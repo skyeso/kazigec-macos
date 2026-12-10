@@ -51,7 +51,11 @@ struct AppMetadata {
     let bundleID: String
     let bundleName: String
     let displayName: String
+    let executableName: String
+    let productDirHint: String
+    let copyrightHint: String
     let privilegedHelpers: [String]
+    let embeddedBundleIDs: [String]
 
     var title: String {
         if !displayName.isEmpty { return displayName }
@@ -60,13 +64,69 @@ struct AppMetadata {
     }
 }
 
-// MARK: - Deep Scanner (5 Layers)
+// MARK: - Deep Scanner (v0.2 Universal Engine)
 
 enum DeepScanner {
-    private static let genericTokens: Set<String> = [
-        "app", "mac", "macos", "osx", "the", "pro", "lite", "free",
-        "helper", "agent", "daemon", "service", "updater", "installer",
-        "uninstaller", "launcher", "client", "desktop", "application", "main"
+    private static let domainTLDs: Set<String> = [
+        "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "uk", "us",
+        "eu", "de", "fr", "jp", "cn", "ru", "tr", "nl", "ch", "se", "no", "fi",
+        "dk", "it", "es", "ca", "au", "nz", "br", "in", "kr", "tw", "sg", "hk",
+        "me", "tv", "cc", "ai", "app", "dev", "xyz", "pro", "biz", "info", "name",
+        "gg", "sh", "so", "to", "fm", "im", "is", "ly", "am", "at", "be", "cz",
+        "pl", "pt", "gr", "hu", "ie", "il", "mx", "ar", "cl", "za", "ua", "ro"
+    ]
+
+    private static let genericTokens: Set<String> = {
+        var s: Set<String> = [
+            "app", "apps", "mac", "macos", "osx", "apple", "darwin", "cocoa",
+            "helper", "helpers", "browser", "browsers", "agent", "daemon",
+            "service", "services", "updater", "update", "updates", "installer",
+            "uninstaller", "setup", "launcher", "client", "desktop", "application",
+            "applications", "main", "core", "base", "common", "shared", "default",
+            "user", "users", "data", "cache", "caches", "config", "configuration",
+            "support", "preferences", "library", "system", "private", "public",
+            "local", "global", "cloud", "web", "webkit", "chromium", "electron",
+            "nwjs", "java", "javaapplicationstub", "python", "python3", "node",
+            "ruby", "bash", "zsh", "applet", "droplet", "wrapper", "runner",
+            "loader", "player", "viewer", "editor", "studio", "manager", "monitor",
+            "server", "tool", "tools", "utility", "utilities", "plugin", "plugins",
+            "extension", "extensions", "widget", "widgets", "framework", "frameworks",
+            "bundle", "driver", "drivers", "audio", "video", "media", "music",
+            "photo", "photos", "mail", "chat", "files", "file", "folder", "window",
+            "finder", "safari", "xcode", "release", "debug", "beta", "alpha",
+            "nightly", "canary", "insiders", "dev", "free", "lite", "plus", "mini",
+            "pro", "max", "ultra", "the", "for", "and", "with", "company", "inc",
+            "llc", "ltd", "corp", "corporation", "gmbh", "software", "technologies",
+            "technology", "solutions", "systems", "digital", "labs", "lab", "group",
+            "team", "project", "github", "gitlab", "bitbucket", "sourceforge",
+            "pkg", "masreceipt", "appstore", "code cache", "gpucache", "shadercache",
+            "crashpad", "local storage", "session storage", "indexeddb", "service worker"
+        ]
+        s.formUnion(domainTLDs)
+        return s
+    }()
+
+    private static let releaseChannels: Set<String> = [
+        "beta", "nightly", "canary", "insiders", "alpha", "dev"
+    ]
+
+    private static let knownStripExtensions: [String] = [
+        ".savedstate", ".binarycookies", ".qlgenerator", ".mdimporter",
+        ".systemextension", ".prefpane", ".component", ".workflow", ".service",
+        ".plugin", ".bundle", ".driver", ".saver", ".appex", ".vst3", ".vst",
+        ".kext", ".xpc", ".app", ".plist", ".bom", ".cache", ".cookies",
+        ".ips", ".diag", ".spin", ".crash", ".log"
+    ]
+
+    private static let bundleExtensions: Set<String> = [
+        "app", "appex", "framework", "bundle", "plugin", "kext",
+        "systemextension", "prefpane", "qlgenerator", "mdimporter",
+        "saver", "component", "vst", "vst3", "driver", "xpc", "service", "workflow"
+    ]
+
+    private static let ignoredEmbeddedPrefixes: [String] = [
+        "org.sparkle-project.", "com.github.electron.", "com.electron.",
+        "com.reactivecocoa.", "org.mantle.", "com.squirrel."
     ]
 
     static func hasFullDiskAccess() -> Bool {
@@ -88,7 +148,7 @@ enum DeepScanner {
             case .notAnApp:
                 return "Lütfen geçerli bir macOS uygulama paketi (.app) seçin."
             case .protectedSystemApp:
-                return "Güvenlik nedeniyle macOS sistem uygulamaları (/System) kaldırılamaz."
+                return "Güvenlik nedeniyle macOS sistem uygulamaları (/System, /usr/bin) kaldırılamaz."
             case .missingInfoPlist:
                 return "Seçilen uygulamanın Info.plist dosyası okunamadı."
             }
@@ -99,9 +159,12 @@ enum DeepScanner {
         guard appURL.pathExtension.lowercased() == "app" else {
             throw ScanError.notAnApp
         }
-        let rawPath = appURL.path
+        let rawPath = (appURL.path as NSString).standardizingPath
         let resolvedPath = appURL.resolvingSymlinksInPath().path
-        if rawPath.hasPrefix("/System/") || resolvedPath.hasPrefix("/System/") {
+        if rawPath == "/Applications" || resolvedPath == "/Applications"
+            || rawPath == "/System" || rawPath.hasPrefix("/System/")
+            || resolvedPath == "/System" || resolvedPath.hasPrefix("/System/")
+            || rawPath.hasPrefix("/usr/bin/") || resolvedPath.hasPrefix("/usr/bin/") {
             throw ScanError.protectedSystemApp
         }
 
@@ -117,108 +180,675 @@ enum DeepScanner {
 
         let bundleName = (dict["CFBundleName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let displayName = (dict["CFBundleDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let executableName = (dict["CFBundleExecutable"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let productDirHint = (dict["CrProductDirName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let copyrightHint = (dict["NSHumanReadableCopyright"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let smDict = dict["SMPrivilegedExecutables"] as? [String: Any]
         let helpers = smDict.map { Array($0.keys) } ?? []
+        let embeddedIDs = collectEmbeddedBundleIDs(in: appURL)
 
         return AppMetadata(
             appURL: appURL,
             bundleID: bundleID,
             bundleName: bundleName,
             displayName: displayName,
-            privilegedHelpers: helpers
+            executableName: executableName,
+            productDirHint: productDirHint,
+            copyrightHint: copyrightHint,
+            privilegedHelpers: helpers,
+            embeddedBundleIDs: embeddedIDs
         )
+    }
+
+    private static func collectEmbeddedBundleIDs(in appURL: URL) -> [String] {
+        let fm = FileManager.default
+        let subDirs = [
+            "Contents/PlugIns",
+            "Contents/XPCServices",
+            "Contents/Helpers",
+            "Contents/Library/LoginItems",
+            "Contents/Library/SystemExtensions",
+            "Contents/Library/QuickLook",
+            "Contents/Library/Spotlight"
+        ]
+        var found: [String] = []
+        for sub in subDirs {
+            let dirURL = appURL.appendingPathComponent(sub)
+            guard let items = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for item in items {
+                let plist = item.appendingPathComponent("Contents/Info.plist")
+                guard let d = NSDictionary(contentsOf: plist) as? [String: Any],
+                      let bid = (d["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      bid.count >= 3 else { continue }
+                let lower = bid.lowercased()
+                if lower.hasPrefix("com.apple.") || ignoredEmbeddedPrefixes.contains(where: { lower.hasPrefix($0) }) {
+                    continue
+                }
+                found.append(bid)
+            }
+        }
+        return found
+    }
+
+    private struct CodeSignInfo {
+        let teamID: String
+        let authorityDeveloper: String
+    }
+
+    private static func runCommandCapture(_ launchPath: String, _ arguments: [String]) -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: launchPath)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "")
+        }
+    }
+
+    private static func extractCodeSignInfo(for appURL: URL) -> CodeSignInfo {
+        let (_, output) = runCommandCapture("/usr/bin/codesign", ["-dv", "--verbose=2", appURL.path])
+        var teamID = ""
+        var authorityDev = ""
+
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("TeamIdentifier=") && teamID.isEmpty {
+                let val = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespaces)
+                if val != "not set", val.count >= 5, val.lowercased() != "apple",
+                   val.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                    teamID = val
+                }
+            } else if line.hasPrefix("Authority=") && authorityDev.isEmpty {
+                var val = String(line.dropFirst("Authority=".count)).trimmingCharacters(in: .whitespaces)
+                if val.isEmpty || val == "(unavailable)"
+                    || val.hasPrefix("Apple Root")
+                    || val.hasPrefix("Apple Worldwide")
+                    || val.hasPrefix("Developer ID Certification") {
+                    continue
+                }
+                if let colonRange = val.range(of: ":") {
+                    val = String(val[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                }
+                if val.hasSuffix(")"), let parenRange = val.range(of: " (", options: .backwards) {
+                    val = String(val[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                }
+                val = stripCorporateSuffixes(from: val)
+                if val.count >= 3 {
+                    authorityDev = val
+                }
+            }
+        }
+        return CodeSignInfo(teamID: teamID, authorityDeveloper: authorityDev)
+    }
+
+    private static func stripCorporateSuffixes(from raw: String) -> String {
+        let suffixes = [
+            "gmbh & co. kg", "incorporated", "corporation", "limited", "company",
+            "holdings", "holding", "s.a.r.l.", "s.a.r.l", "s.r.o.", "s.r.o",
+            "l.l.c.", "l.l.c", "inc.", "inc", "llc", "ltd.", "ltd",
+            "corp.", "corp", "gmbh", "s.a.", "s.a", "b.v.", "b.v",
+            "n.v.", "n.v", "plc", "pty", "pte", "aps", "ab", "ag", "oy", "co.", "co", "kg"
+        ]
+        var cur = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.")))
+        var changed = true
+        while changed {
+            changed = false
+            let lower = cur.lowercased()
+            for suf in suffixes {
+                for sep in [", ", " "] {
+                    let tail = sep + suf
+                    if lower.hasSuffix(tail) && cur.count > tail.count {
+                        cur = String(cur.dropLast(tail.count))
+                            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.")))
+                        changed = true
+                        break
+                    }
+                }
+                if changed { break }
+            }
+        }
+        return cur
+    }
+
+    private static func extractCopyrightOwner(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var text = raw
+        if let r = text.range(of: "all rights reserved", options: .caseInsensitive) {
+            text = String(text[..<r.lowerBound])
+        }
+        text = text.replacingOccurrences(of: "Copyright", with: " ", options: .caseInsensitive)
+            .replacingOccurrences(of: "(c)", with: " ", options: .caseInsensitive)
+            .replacingOccurrences(of: "©", with: " ")
+        let tokens = text.split(whereSeparator: { $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:-–—()[]")) }
+            .filter { tok in
+                guard !tok.isEmpty else { return false }
+                let stripped = tok.replacingOccurrences(of: "-", with: "")
+                if stripped.allSatisfy({ $0.isNumber }) { return false }
+                return true
+            }
+        let joined = stripCorporateSuffixes(from: tokens.joined(separator: " "))
+        return (joined.count >= 3 && joined.count <= 40) ? joined : ""
+    }
+
+    private struct TokenProfile {
+        let lowerID: String
+        let hasValidBundleID: Bool
+        let allBundleIDs: Set<String>
+        let teamID: String
+        let appTokens: Set<String>
+        let vendorTokens: Set<String>
+        let vendorScopedAppTokens: Set<String>
+        let vendorDomainPrefix: String?
+        let appOwnedDomainPrefix: String?
+        let targetChannels: Set<String>
+        let siblingBundleIDs: Set<String>
+        let hasSiblingVendorApp: Bool
+
+        private static func isValidToken(_ s: String) -> Bool {
+            return s.count >= 3 && !DeepScanner.genericTokens.contains(s)
+        }
+
+        private static func splitWords(_ s: String) -> [String] {
+            return s.lowercased()
+                .components(separatedBy: CharacterSet(charactersIn: " \t-_./"))
+                .map { $0.trimmingCharacters(in: .punctuationCharacters) }
+                .filter { !$0.isEmpty }
+        }
+
+        private static func addVariants(_ raw: String, into set: inout Set<String>, extractCore: Bool) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard trimmed.count >= 3 else { return }
+            if isValidToken(trimmed) {
+                set.insert(trimmed)
+            }
+            let words = splitWords(trimmed)
+            guard !words.isEmpty else { return }
+            if words.count >= 2 {
+                let spaced = words.joined(separator: " ")
+                let compact = words.joined()
+                let hyphen = words.joined(separator: "-")
+                let under = words.joined(separator: "_")
+                for v in [spaced, compact, hyphen, under] where isValidToken(v) {
+                    set.insert(v)
+                }
+                if extractCore {
+                    let core = words.filter { isValidToken($0) }
+                    if !core.isEmpty && core.count < words.count {
+                        if core.count == 1 {
+                            if isValidToken(core[0]) { set.insert(core[0]) }
+                        } else {
+                            for v in [
+                                core.joined(separator: " "),
+                                core.joined(),
+                                core.joined(separator: "-"),
+                                core.joined(separator: "_")
+                            ] where isValidToken(v) {
+                                set.insert(v)
+                            }
+                        }
+                    }
+                }
+            } else if isValidToken(words[0]) {
+                set.insert(words[0])
+            }
+        }
+
+        static func build(from metadata: AppMetadata, codeSign: CodeSignInfo) -> TokenProfile {
+            let lowerID = metadata.bundleID.lowercased()
+            let hasValidID = lowerID.count >= 3
+
+            var allBundleIDs = Set<String>()
+            if hasValidID { allBundleIDs.insert(lowerID) }
+            for h in metadata.privilegedHelpers {
+                let lh = h.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                if lh.count >= 3 { allBundleIDs.insert(lh) }
+            }
+            for e in metadata.embeddedBundleIDs {
+                let le = e.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                if le.count >= 3 { allBundleIDs.insert(le) }
+            }
+
+            var appTokens = Set<String>()
+            var vendorTokens = Set<String>()
+
+            for bid in allBundleIDs where !bid.hasPrefix("com.apple.") {
+                appTokens.insert(bid)
+            }
+
+            // Reverse-domain parts of CFBundleIdentifier
+            var vendorDomainPrefix: String? = nil
+            if hasValidID {
+                let rawParts = lowerID.split(separator: ".").map(String.init)
+                if rawParts.count >= 2 && rawParts[1] != "apple" && rawParts[1].count >= 3 {
+                    vendorDomainPrefix = rawParts[0] + "." + rawParts[1] + "."
+                }
+                var idx = 0
+                while idx < rawParts.count && (rawParts[idx].count < 3 || DeepScanner.domainTLDs.contains(rawParts[idx])) {
+                    idx += 1
+                }
+                let remaining = Array(rawParts[idx...])
+                let meaningful = remaining.filter { isValidToken($0) }
+                if meaningful.count == 1 {
+                    addVariants(meaningful[0], into: &appTokens, extractCore: false)
+                    addVariants(meaningful[0], into: &vendorTokens, extractCore: false)
+                } else if meaningful.count >= 2 {
+                    addVariants(meaningful[0], into: &vendorTokens, extractCore: false)
+                    for part in meaningful.dropFirst() {
+                        addVariants(part, into: &appTokens, extractCore: true)
+                    }
+                    let joinedCompact = meaningful.joined()
+                    let joinedHyphen = meaningful.joined(separator: "-")
+                    if isValidToken(joinedCompact) { appTokens.insert(joinedCompact) }
+                    if isValidToken(joinedHyphen) { appTokens.insert(joinedHyphen) }
+                }
+            }
+
+            // App names (CFBundleName, CFBundleDisplayName, CFBundleExecutable, .app filename)
+            let appFileName = metadata.appURL.deletingPathExtension().lastPathComponent
+            let rawAppNames = [
+                metadata.bundleName,
+                metadata.displayName,
+                metadata.executableName,
+                appFileName
+            ]
+            for raw in rawAppNames {
+                addVariants(raw, into: &appTokens, extractCore: true)
+            }
+
+            // CrProductDirName hint (e.g. "BraveSoftware/Brave-Browser", "Google/Chrome")
+            if !metadata.productDirHint.isEmpty {
+                let comps = metadata.productDirHint.split(separator: "/").map(String.init)
+                if comps.count >= 2 {
+                    addVariants(comps[0], into: &vendorTokens, extractCore: true)
+                    for c in comps.dropFirst() {
+                        addVariants(c, into: &appTokens, extractCore: true)
+                    }
+                } else if comps.count == 1 {
+                    addVariants(comps[0], into: &appTokens, extractCore: true)
+                }
+            }
+
+            // CodeSign Authority developer name (and copyright fallback)
+            if !codeSign.authorityDeveloper.isEmpty {
+                addVariants(codeSign.authorityDeveloper, into: &vendorTokens, extractCore: true)
+            } else {
+                let owner = DeepScanner.extractCopyrightOwner(metadata.copyrightHint)
+                if !owner.isEmpty {
+                    addVariants(owner, into: &vendorTokens, extractCore: true)
+                }
+            }
+
+            // Vendor-scoped app tokens (strip leading vendor word from multi-word app names, e.g. "Microsoft Teams" -> "teams")
+            var vendorScopedAppTokens = appTokens
+            for raw in rawAppNames {
+                let words = splitWords(raw)
+                guard words.count >= 2 else { continue }
+                if vendorTokens.contains(words[0]) {
+                    let rest = Array(words.dropFirst()).joined(separator: " ")
+                    addVariants(rest, into: &vendorScopedAppTokens, extractCore: true)
+                }
+            }
+
+            // App-owned domain prefix (e.g. "us.zoom.", "com.brave.", "com.wireguard.") ONLY when vendor segment itself is an app token
+            var appOwnedDomainPrefix: String? = nil
+            if let vPrefix = vendorDomainPrefix {
+                let segs = vPrefix.split(separator: ".").map(String.init)
+                if segs.count == 2 && appTokens.contains(segs[1]) {
+                    appOwnedDomainPrefix = vPrefix
+                }
+            }
+
+            // Release channels explicitly present in target app
+            var targetChannels = Set<String>()
+            for raw in rawAppNames + [metadata.bundleID] {
+                for w in splitWords(raw) where DeepScanner.releaseChannels.contains(w) {
+                    targetChannels.insert(w)
+                }
+            }
+
+            // Inspect sibling apps in /Applications to protect shared vendor/team containers
+            var siblingBundleIDs = Set<String>()
+            var hasSiblingVendorApp = false
+            let targetResolved = metadata.appURL.resolvingSymlinksInPath().path
+            if let appEntries = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
+                for entry in appEntries where entry.lowercased().hasSuffix(".app") {
+                    let url = URL(fileURLWithPath: "/Applications").appendingPathComponent(entry)
+                    if url.resolvingSymlinksInPath().path == targetResolved { continue }
+                    let plist = url.appendingPathComponent("Contents/Info.plist")
+                    guard let d = NSDictionary(contentsOf: plist) as? [String: Any],
+                          let sbid = (d["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                          !sbid.isEmpty, sbid != lowerID else { continue }
+                    siblingBundleIDs.insert(sbid)
+                    if let vPrefix = vendorDomainPrefix, sbid.hasPrefix(vPrefix) {
+                        hasSiblingVendorApp = true
+                    }
+                }
+            }
+            if appOwnedDomainPrefix != nil && hasSiblingVendorApp {
+                appOwnedDomainPrefix = nil
+            }
+
+            return TokenProfile(
+                lowerID: lowerID,
+                hasValidBundleID: hasValidID,
+                allBundleIDs: allBundleIDs,
+                teamID: codeSign.teamID.lowercased(),
+                appTokens: appTokens,
+                vendorTokens: vendorTokens,
+                vendorScopedAppTokens: vendorScopedAppTokens,
+                vendorDomainPrefix: vendorDomainPrefix,
+                appOwnedDomainPrefix: appOwnedDomainPrefix,
+                targetChannels: targetChannels,
+                siblingBundleIDs: siblingBundleIDs,
+                hasSiblingVendorApp: hasSiblingVendorApp
+            )
+        }
+
+        static func stripExtensions(_ lowerName: String) -> String {
+            var cur = lowerName
+            var changed = true
+            while changed {
+                changed = false
+                for ext in DeepScanner.knownStripExtensions where cur.hasSuffix(ext) && cur.count > ext.count {
+                    cur.removeLast(ext.count)
+                    changed = true
+                    break
+                }
+            }
+            return cur
+        }
+
+        private func hasConflictingChannel(_ candidateLower: String) -> Bool {
+            let words = TokenProfile.splitWords(candidateLower)
+            for w in words where DeepScanner.releaseChannels.contains(w) {
+                if !targetChannels.contains(w) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func matchesTokenSet(_ rawLower: String, tokens: Set<String>) -> Bool {
+            if siblingBundleIDs.contains(rawLower) || siblingBundleIDs.contains(TokenProfile.stripExtensions(rawLower)) {
+                return false
+            }
+
+            for bid in allBundleIDs {
+                if rawLower == bid
+                    || rawLower.hasPrefix(bid + ".")
+                    || rawLower.hasPrefix(bid + "-")
+                    || rawLower.hasPrefix(bid + "_")
+                    || rawLower.hasPrefix(bid + " ")
+                    || rawLower.hasSuffix("." + bid)
+                    || rawLower.contains("." + bid + ".") {
+                    return !hasConflictingChannel(rawLower)
+                }
+            }
+
+            if let ownedPrefix = appOwnedDomainPrefix, rawLower.hasPrefix(ownedPrefix) {
+                return !hasConflictingChannel(rawLower)
+            }
+
+            let base = TokenProfile.stripExtensions(rawLower)
+            if DeepScanner.genericTokens.contains(base) {
+                return false
+            }
+
+            for tok in tokens {
+                if base == tok || rawLower == tok {
+                    return true
+                }
+                // >= 5-char tokens allow clean delimiter or version-number suffixes
+                if tok.count >= 5 && base.hasPrefix(tok) && !hasConflictingChannel(base) {
+                    let rest = base.dropFirst(tok.count)
+                    if let first = rest.first {
+                        if first == "." || first == "-" || first == "_" || first == " " || first.isNumber {
+                            return true
+                        }
+                    }
+                }
+                // Receipt / reverse-domain middle token match (e.g. com.apple.pkg.iMovie_AppStore, com.vendor.pkg.AppName)
+                if tok.count >= 5 && !hasConflictingChannel(base) {
+                    if base.contains("." + tok + ".")
+                        || base.contains("." + tok + "_")
+                        || base.contains("." + tok + "-")
+                        || base.hasSuffix("." + tok) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        func matchesApp(_ itemName: String) -> Bool {
+            let lower = itemName.lowercased()
+            if matchesTokenSet(lower, tokens: appTokens) { return true }
+            if lower.hasPrefix("group.") {
+                let sub = String(lower.dropFirst("group.".count))
+                if matchesTokenSet(sub, tokens: appTokens) { return true }
+            }
+            if !teamID.isEmpty && lower.hasPrefix(teamID + ".") {
+                var sub = String(lower.dropFirst(teamID.count + 1))
+                if sub.hasPrefix("group.") {
+                    sub = String(sub.dropFirst("group.".count))
+                }
+                if matchesTokenSet(sub, tokens: appTokens) { return true }
+            }
+            return false
+        }
+
+        func matchesAppInsideVendor(_ itemName: String) -> Bool {
+            let lower = itemName.lowercased()
+            if matchesApp(itemName) { return true }
+            return matchesTokenSet(lower, tokens: vendorScopedAppTokens)
+        }
+
+        func matchesVendor(_ dirName: String) -> Bool {
+            let lower = dirName.lowercased()
+            let base = TokenProfile.stripExtensions(lower)
+            if vendorTokens.contains(lower) || vendorTokens.contains(base) {
+                return true
+            }
+            let corpTails = ["software", "labs", "inc", "corp", "llc", "ltd", "studio", "studios", "systems", "technologies"]
+            for v in vendorTokens where v.count >= 4 {
+                for tail in corpTails {
+                    if base == v + tail || base == v + "-" + tail || base == v + " " + tail {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        func matchesGroupContainer(_ itemName: String) -> Bool {
+            if matchesApp(itemName) { return true }
+            let lower = itemName.lowercased()
+            guard !teamID.isEmpty else { return false }
+            if lower == teamID || lower.hasPrefix(teamID + ".") {
+                let rem = lower == teamID ? "" : String(lower.dropFirst(teamID.count + 1))
+                if siblingBundleIDs.contains(where: { rem == $0 || rem.hasPrefix($0 + ".") }) {
+                    return false
+                }
+                if rem.isEmpty || !hasSiblingVendorApp || matchesAppInsideVendor(rem) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func matchesCrashReport(_ fileName: String) -> Bool {
+            let lower = fileName.lowercased()
+            guard lower.hasSuffix(".ips") || lower.hasSuffix(".crash") || lower.hasSuffix(".spin") || lower.hasSuffix(".diag") else {
+                return false
+            }
+            if matchesApp(fileName) { return true }
+            // Format: <ProcessName>-2026-12-10-... or <ProcessName>_2026-12-10-...
+            for sep in ["-20", "_20"] {
+                if let r = lower.range(of: sep) {
+                    let prefix = String(lower[..<r.lowerBound])
+                    if prefix.count >= 3 && matchesApp(prefix) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+
+    private static func isSafeTargetPath(_ path: String, home: String, protectedContainers: Set<String>) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let std = (path as NSString).standardizingPath
+        let resolvedParent: String = {
+            let u = URL(fileURLWithPath: std)
+            return u.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(u.lastPathComponent).path
+        }()
+
+        for candidate in [std, resolvedParent] {
+            if protectedContainers.contains(candidate) { return false }
+            if candidate == "/" || candidate == "/Applications" || candidate == "/Applications/Utilities"
+                || candidate == "/System" || candidate.hasPrefix("/System/")
+                || candidate == "/usr" || candidate == "/usr/bin" || candidate.hasPrefix("/usr/bin/")
+                || candidate == "/usr/sbin" || candidate.hasPrefix("/usr/sbin/")
+                || candidate == "/usr/lib" || candidate.hasPrefix("/usr/lib/")
+                || candidate == "/bin" || candidate.hasPrefix("/bin/")
+                || candidate == "/sbin" || candidate.hasPrefix("/sbin/")
+                || candidate == "/Library" || candidate == "/Users"
+                || candidate == "/var" || candidate == "/private" || candidate == "/private/var"
+                || candidate == "/etc" || candidate == "/private/etc"
+                || candidate == "/tmp" || candidate == "/private/tmp"
+                || candidate == "/usr/local" || candidate == "/usr/local/bin"
+                || candidate == "/usr/local/lib" || candidate == "/usr/local/share"
+                || candidate == "/usr/local/include" || candidate == "/opt"
+                || candidate == "/opt/homebrew" || candidate == "/opt/homebrew/bin"
+                || candidate == home || candidate == home + "/Library"
+                || candidate == home + "/Applications" || candidate == home + "/Desktop"
+                || candidate == home + "/Documents" || candidate == home + "/Downloads" {
+                return false
+            }
+            if candidate.split(separator: "/").count < 2 {
+                return false
+            }
+        }
+        return true
     }
 
     static func scan(metadata: AppMetadata) -> [RemnantItem] {
         let fm = FileManager.default
         let home = NSHomeDirectory()
+        let codeSign = extractCodeSignInfo(for: metadata.appURL)
+        let profile = TokenProfile.build(from: metadata, codeSign: codeSign)
+
+        let twoLevelSubfolders = [
+            "Application Support",
+            "Caches",
+            "Logs"
+        ]
+        let singleLevelSubfolders = [
+            "Preferences",
+            "Preferences/ByHost",
+            "Containers",
+            "HTTPStorages",
+            "Saved Application State",
+            "WebKit",
+            "Cookies"
+        ]
+        let pluginSubfolders = [
+            "PreferencePanes",
+            "QuickLook",
+            "Spotlight",
+            "Services",
+            "Contextual Menu Items",
+            "Input Methods",
+            "Internet Plug-Ins",
+            "Screen Savers"
+        ]
+        let serviceSubfolders: [(String, Bool)] = [
+            ("LaunchAgents", true),
+            ("LaunchDaemons", true),
+            ("PrivilegedHelperTools", false)
+        ]
+
+        // Build protected container roots so a container directory itself can never be targeted
+        var protectedContainers: Set<String> = [
+            "/var/db", "/var/db/receipts", "/private/var/db", "/private/var/db/receipts",
+            "/var/folders", "/private/var/folders", "/Library/Frameworks", home + "/Library/Frameworks"
+        ]
+        let allKnownRelatives = twoLevelSubfolders + singleLevelSubfolders + pluginSubfolders
+            + ["Group Containers", "Application Scripts", "Audio", "Audio/Plug-Ins", "Logs/DiagnosticReports"]
+            + serviceSubfolders.map { $0.0 }
+        for root in [home + "/Library", "/Library"] {
+            protectedContainers.insert(root)
+            for rel in allKnownRelatives {
+                let p = (root as NSString).appendingPathComponent(rel)
+                protectedContainers.insert((p as NSString).standardizingPath)
+            }
+            let audioRoot = (root as NSString).appendingPathComponent("Audio/Plug-Ins")
+            if let audioSubs = try? fm.contentsOfDirectory(atPath: audioRoot) {
+                for s in audioSubs where !s.hasPrefix(".") {
+                    protectedContainers.insert(((audioRoot as NSString).appendingPathComponent(s) as NSString).standardizingPath)
+                }
+            }
+        }
+
         var seenCanonical = Set<String>()
+        var capturedDirectories = Set<String>()
         var results: [RemnantItem] = []
 
-        let lowerID = metadata.bundleID.lowercased()
-        let hasValidBundleID = lowerID.count >= 3
-        let helperIDs = Set(metadata.privilegedHelpers.map { $0.lowercased() }.filter { $0.count >= 3 })
-
-        // Valid name tokens (strictly >= 3 chars and non-generic)
-        let rawNames = [
-            metadata.bundleName,
-            metadata.displayName,
-            metadata.appURL.deletingPathExtension().lastPathComponent
-        ]
-        var exactNames = Set<String>()
-        var compactNames = Set<String>()
-        for raw in rawNames {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard trimmed.count >= 3, !genericTokens.contains(trimmed) else { continue }
-            exactNames.insert(trimmed)
-            let compact = trimmed.replacingOccurrences(of: " ", with: "")
-            if compact.count >= 4 && !genericTokens.contains(compact) {
-                compactNames.insert(compact)
-            }
-        }
-
-        func stripKnownExtensions(_ name: String) -> String {
-            let suffixes = [
-                ".savedstate", ".binarycookies", ".prefpane", ".app",
-                ".plist", ".bom", ".cache", ".cookies", ".log", ".crash"
-            ]
-            var current = name
-            for s in suffixes where current.hasSuffix(s) && current.count > s.count {
-                current.removeLast(s.count)
-            }
-            return current
-        }
-
-        func matchesName(_ itemName: String) -> Bool {
-            let lower = itemName.lowercased()
-            if helperIDs.contains(lower) || helperIDs.contains(stripKnownExtensions(lower)) {
-                return true
-            }
-            if hasValidBundleID {
-                if lower == lowerID
-                    || lower.hasPrefix(lowerID + ".")
-                    || lower.hasPrefix(lowerID + "-")
-                    || lower.hasPrefix(lowerID + "_")
-                    || lower.hasPrefix(lowerID + " ")
-                    || lower.hasSuffix("." + lowerID)
-                    || lower.contains("." + lowerID + ".") {
-                    return true
-                }
-            }
-            let base = stripKnownExtensions(lower)
-            for name in exactNames {
-                if base == name { return true }
-                if name.count >= 4 {
-                    if base.hasPrefix(name + " ")
-                        || base.hasPrefix(name + ".")
-                        || base.hasPrefix(name + "-")
-                        || base.hasPrefix(name + "_") {
-                        return true
-                    }
-                }
-            }
-            for compact in compactNames {
-                if base == compact { return true }
-            }
-            return false
-        }
-
         func canonicalKey(for path: String) -> String {
-            let url = URL(fileURLWithPath: path)
+            let std = (path as NSString).standardizingPath
+            let url = URL(fileURLWithPath: std)
             let parent = url.deletingLastPathComponent().resolvingSymlinksInPath()
             return parent.appendingPathComponent(url.lastPathComponent).path
         }
 
-        func addFileItem(path: String, category: RemnantCategory) {
-            let key = canonicalKey(for: path)
-            guard !seenCanonical.contains(key) else { return }
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &isDir) || (try? fm.attributesOfItem(atPath: path)) != nil else {
-                return
+        func isCoveredByCapturedDir(_ canonicalPath: String) -> Bool {
+            for dir in capturedDirectories {
+                if canonicalPath == dir || canonicalPath.hasPrefix(dir + "/") {
+                    return true
+                }
             }
+            return false
+        }
+
+        func addFileItem(path: String, category: RemnantCategory) {
+            guard isSafeTargetPath(path, home: home, protectedContainers: protectedContainers) else { return }
+            let key = canonicalKey(for: path)
+            guard !seenCanonical.contains(key), !isCoveredByCapturedDir(key) else { return }
+
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: path, isDirectory: &isDir)
+            let isSymlinkOrAttr = !exists && ((try? fm.attributesOfItem(atPath: path)) != nil)
+            guard exists || isSymlinkOrAttr else { return }
+
+            if isDir.boolValue && !isSymlinkOrAttr {
+                // Remove any already-added descendant items so parent + child are never duplicated
+                let prefix = key + "/"
+                results.removeAll { existing in
+                    guard let ep = existing.filePath else { return false }
+                    let ek = canonicalKey(for: ep)
+                    if ek.hasPrefix(prefix) {
+                        seenCanonical.remove(ek)
+                        capturedDirectories.remove(ek)
+                        return true
+                    }
+                    return false
+                }
+                capturedDirectories.insert(key)
+            }
+
             seenCanonical.insert(key)
             let size = calculateSize(atPath: path)
-            let needsRoot = !path.hasPrefix(home + "/") && !fm.isDeletableFile(atPath: path)
+            let needsRoot = (!path.hasPrefix(home + "/") && !fm.isDeletableFile(atPath: path))
                 || path.hasPrefix("/Library/")
                 || path.hasPrefix("/var/db/receipts/")
                 || path.hasPrefix("/private/var/db/receipts/")
@@ -233,72 +863,195 @@ enum DeepScanner {
             ))
         }
 
-        func scanDirectory(_ dirPath: String, category: RemnantCategory, inspectLaunchPlist: Bool = false) {
-            guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return }
-            let appResolvedPath = metadata.appURL.resolvingSymlinksInPath().path.lowercased()
-            let appRawPath = metadata.appURL.path.lowercased()
+        func bundlePlistMatchesApp(atPath bundlePath: String) -> Bool {
+            let infoPlist = (bundlePath as NSString).appendingPathComponent("Contents/Info.plist")
+            guard let dict = NSDictionary(contentsOfFile: infoPlist) as? [String: Any],
+                  let bid = (dict["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !bid.isEmpty else {
+                return false
+            }
+            return profile.matchesApp(bid)
+        }
 
-            for entry in entries where entry != ".DS_Store" {
+        func scanTwoLevelDirectory(_ dirPath: String, category: RemnantCategory) {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return }
+            for entry in entries where entry != ".DS_Store" && entry != ".localized" {
                 let fullPath = (dirPath as NSString).appendingPathComponent(entry)
-                if matchesName(entry) {
+                var isDir: ObjCBool = false
+                let exists = fm.fileExists(atPath: fullPath, isDirectory: &isDir)
+                guard exists || (try? fm.attributesOfItem(atPath: fullPath)) != nil else { continue }
+
+                let isVendorMatch = isDir.boolValue && profile.matchesVendor(entry)
+                let isAppMatch = profile.matchesApp(entry)
+
+                if isVendorMatch {
+                    let subEntries = ((try? fm.contentsOfDirectory(atPath: fullPath)) ?? [])
+                        .filter { $0 != ".DS_Store" && $0 != ".localized" }
+                    let matchedSubs = subEntries.filter { profile.matchesAppInsideVendor($0) }
+                    if !matchedSubs.isEmpty {
+                        if matchedSubs.count == subEntries.count {
+                            addFileItem(path: fullPath, category: category)
+                        } else {
+                            for sub in matchedSubs {
+                                addFileItem(path: (fullPath as NSString).appendingPathComponent(sub), category: category)
+                            }
+                        }
+                        continue
+                    }
+                }
+
+                if isAppMatch {
+                    addFileItem(path: fullPath, category: category)
+                }
+            }
+        }
+
+        func scanSingleDirectory(
+            _ dirPath: String,
+            category: RemnantCategory,
+            inspectPluginBundlePlist: Bool = false,
+            useGroupContainerRule: Bool = false
+        ) {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return }
+            for entry in entries where entry != ".DS_Store" && entry != ".localized" {
+                let fullPath = (dirPath as NSString).appendingPathComponent(entry)
+                let matched = useGroupContainerRule ? profile.matchesGroupContainer(entry) : profile.matchesApp(entry)
+                if matched {
                     addFileItem(path: fullPath, category: category)
                     continue
                 }
-                if inspectLaunchPlist && entry.lowercased().hasSuffix(".plist") {
-                    if plistReferencesApp(atPath: fullPath, lowerID: hasValidBundleID ? lowerID : nil, helperIDs: helperIDs, appRawPath: appRawPath, appResolvedPath: appResolvedPath) {
-                        addFileItem(path: fullPath, category: category)
-                    }
+                if inspectPluginBundlePlist && bundlePlistMatchesApp(atPath: fullPath) {
+                    addFileItem(path: fullPath, category: category)
                 }
+            }
+        }
+
+        func scanAudioPlugIns(_ audioPlugInsPath: String) {
+            guard let topEntries = try? fm.contentsOfDirectory(atPath: audioPlugInsPath) else { return }
+            let standardAudioBuckets: Set<String> = [
+                "components", "hal", "vst", "vst3", "mas", "digidesign", "wpapi", "ara"
+            ]
+            for entry in topEntries where entry != ".DS_Store" && entry != ".localized" {
+                let fullPath = (audioPlugInsPath as NSString).appendingPathComponent(entry)
+                if standardAudioBuckets.contains(entry.lowercased()) {
+                    // Scan plugins inside Audio/Plug-Ins/<Bucket>, including 2-level vendor subfolders & plugin Info.plist
+                    guard let plugins = try? fm.contentsOfDirectory(atPath: fullPath) else { continue }
+                    for item in plugins where item != ".DS_Store" && item != ".localized" {
+                        let itemPath = (fullPath as NSString).appendingPathComponent(item)
+                        let ext = (item as NSString).pathExtension.lowercased()
+                        var isDir: ObjCBool = false
+                        _ = fm.fileExists(atPath: itemPath, isDirectory: &isDir)
+
+                        if profile.matchesApp(item) || bundlePlistMatchesApp(atPath: itemPath) {
+                            addFileItem(path: itemPath, category: .library)
+                        } else if isDir.boolValue && !bundleExtensions.contains(ext) && profile.matchesVendor(item) {
+                            let subPlugins = ((try? fm.contentsOfDirectory(atPath: itemPath)) ?? [])
+                                .filter { $0 != ".DS_Store" && $0 != ".localized" }
+                            let matchedSubs = subPlugins.filter {
+                                profile.matchesAppInsideVendor($0)
+                                    || bundlePlistMatchesApp(atPath: (itemPath as NSString).appendingPathComponent($0))
+                            }
+                            if !matchedSubs.isEmpty {
+                                if matchedSubs.count == subPlugins.count {
+                                    addFileItem(path: itemPath, category: .library)
+                                } else {
+                                    for s in matchedSubs {
+                                        addFileItem(path: (itemPath as NSString).appendingPathComponent(s), category: .library)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if profile.matchesApp(entry) || bundlePlistMatchesApp(atPath: fullPath) {
+                    addFileItem(path: fullPath, category: .library)
+                }
+            }
+        }
+
+        func scanDiagnosticReports(_ dirPath: String) {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { return }
+            for entry in entries where profile.matchesCrashReport(entry) {
+                addFileItem(path: (dirPath as NSString).appendingPathComponent(entry), category: .library)
             }
         }
 
         // LAYER 1: App Bundle
         addFileItem(path: metadata.appURL.path, category: .appBundle)
 
-        // LAYER 2: User & System Libraries + /private/var/folders
-        let librarySubfolders = [
-            "Application Support",
-            "Caches",
-            "Preferences",
-            "Preferences/ByHost",
-            "Containers",
-            "Group Containers",
-            "HTTPStorages",
-            "Saved Application State",
-            "Logs",
-            "WebKit",
-            "Cookies",
-            "Application Scripts",
-            "PreferencePanes"
-        ]
+        // LAYER 2: 2-Layer Deep Scan across ~/Library, /Library & /private/var/folders
         for root in [home + "/Library", "/Library"] {
-            for sub in librarySubfolders {
-                scanDirectory((root as NSString).appendingPathComponent(sub), category: .library)
+            for sub in twoLevelSubfolders {
+                scanTwoLevelDirectory((root as NSString).appendingPathComponent(sub), category: .library)
             }
+            scanDiagnosticReports((root as NSString).appendingPathComponent("Logs/DiagnosticReports"))
+            scanSingleDirectory(
+                (root as NSString).appendingPathComponent("Group Containers"),
+                category: .library,
+                useGroupContainerRule: true
+            )
+            scanSingleDirectory(
+                (root as NSString).appendingPathComponent("Application Scripts"),
+                category: .library,
+                useGroupContainerRule: true
+            )
+            for sub in singleLevelSubfolders {
+                scanSingleDirectory((root as NSString).appendingPathComponent(sub), category: .library)
+            }
+            for sub in pluginSubfolders {
+                scanSingleDirectory(
+                    (root as NSString).appendingPathComponent(sub),
+                    category: .library,
+                    inspectPluginBundlePlist: true
+                )
+            }
+            scanAudioPlugIns((root as NSString).appendingPathComponent("Audio/Plug-Ins"))
         }
-        scanVarFolders(matchesName: matchesName, addFileItem: { addFileItem(path: $0, category: .library) })
 
-        // LAYER 3: Background Services & Privileged Helpers
-        let launchDirs = [
-            (home + "/Library/LaunchAgents", true),
-            ("/Library/LaunchAgents", true),
-            ("/Library/LaunchDaemons", true),
-            ("/Library/PrivilegedHelperTools", false)
-        ]
-        for (dir, isPlistDir) in launchDirs {
-            scanDirectory(dir, category: .service, inspectLaunchPlist: isPlistDir)
-        }
+        scanVarFolders(
+            matchesItem: { profile.matchesGroupContainer($0) },
+            addFileItem: { addFileItem(path: $0, category: .library) }
+        )
 
-        // LAYER 4: Installation Receipts (/var/db/receipts)
-        if let receiptEntries = try? fm.contentsOfDirectory(atPath: "/var/db/receipts") {
-            for entry in receiptEntries {
-                let lower = entry.lowercased()
-                guard lower.hasSuffix(".bom") || lower.hasSuffix(".plist") else { continue }
-                if matchesName(entry) {
-                    addFileItem(path: "/var/db/receipts/" + entry, category: .receipt)
+        // LAYER 3: Background Services & Privileged Helpers (~/Library & /Library)
+        let appResolvedLower = metadata.appURL.resolvingSymlinksInPath().path.lowercased()
+        let appRawLower = metadata.appURL.path.lowercased()
+        let capturedLowerDirs = capturedDirectories.map { $0.lowercased() }
+
+        for root in [home + "/Library", "/Library"] {
+            for (sub, isPlistDir) in serviceSubfolders {
+                let dirPath = (root as NSString).appendingPathComponent(sub)
+                guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { continue }
+                for entry in entries where entry != ".DS_Store" {
+                    let fullPath = (dirPath as NSString).appendingPathComponent(entry)
+                    if profile.matchesApp(entry) {
+                        addFileItem(path: fullPath, category: .service)
+                        continue
+                    }
+                    if isPlistDir && entry.lowercased().hasSuffix(".plist") {
+                        if plistReferencesApp(
+                            atPath: fullPath,
+                            profile: profile,
+                            appRawLower: appRawLower,
+                            appResolvedLower: appResolvedLower,
+                            capturedLowerDirs: capturedLowerDirs
+                        ) {
+                            addFileItem(path: fullPath, category: .service)
+                        }
+                    }
                 }
             }
         }
+
+        // LAYER 4: Installation Receipts & Deep .pkg BOM Remnant Scan (/var/db/receipts)
+        scanReceiptsAndBOM(
+            metadata: metadata,
+            profile: profile,
+            home: home,
+            protectedContainers: protectedContainers,
+            canonicalKey: canonicalKey,
+            isCoveredByCapturedDir: isCoveredByCapturedDir,
+            addFileItem: addFileItem
+        )
 
         // Sort filesystem remnants cleanly before appending Layer 5
         results.sort {
@@ -309,7 +1062,7 @@ enum DeepScanner {
         }
 
         // LAYER 5: System Records (TCC & cfprefsd)
-        if hasValidBundleID {
+        if profile.hasValidBundleID {
             results.append(RemnantItem(
                 category: .systemRecord,
                 displayPath: "Gizlilik & Güvenlik (TCC) İzinlerini Sıfırla (tccutil reset All \(metadata.bundleID))",
@@ -333,37 +1086,196 @@ enum DeepScanner {
         return results
     }
 
+    private static func scanReceiptsAndBOM(
+        metadata: AppMetadata,
+        profile: TokenProfile,
+        home: String,
+        protectedContainers: Set<String>,
+        canonicalKey: (String) -> String,
+        isCoveredByCapturedDir: (String) -> Bool,
+        addFileItem: (String, RemnantCategory) -> Void
+    ) {
+        let fm = FileManager.default
+        let receiptsDir = "/var/db/receipts"
+        guard let receiptEntries = try? fm.contentsOfDirectory(atPath: receiptsDir) else { return }
+
+        let isAppleApp = profile.lowerID.hasPrefix("com.apple.")
+        var matchedBaseNames = Set<String>()
+        var vendorCandidateBOMs: [String] = []
+
+        for entry in receiptEntries {
+            let lower = entry.lowercased()
+            if !isAppleApp && lower.hasPrefix("com.apple.") { continue }
+            let isBOM = lower.hasSuffix(".bom")
+            let isPlist = lower.hasSuffix(".plist")
+            guard isBOM || isPlist else { continue }
+
+            let baseName = (entry as NSString).deletingPathExtension
+            if profile.matchesApp(entry) || profile.matchesApp(baseName) {
+                matchedBaseNames.insert(baseName)
+            } else if isBOM, let vPrefix = profile.vendorDomainPrefix, lower.hasPrefix(vPrefix) {
+                vendorCandidateBOMs.append(baseName)
+            }
+        }
+
+        let appCanon = canonicalKey(metadata.appURL.path)
+        var bomOutputCache: [String: (prefix: String, lines: [String])] = [:]
+
+        func readBOM(baseName: String) -> (prefix: String, lines: [String])? {
+            if let cached = bomOutputCache[baseName] { return cached }
+            let bomPath = (receiptsDir as NSString).appendingPathComponent(baseName + ".bom")
+            guard fm.isReadableFile(atPath: bomPath) else { return nil }
+
+            let plistPath = (receiptsDir as NSString).appendingPathComponent(baseName + ".plist")
+            var installPrefix = "/"
+            if let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+               let rawPref = dict["InstallPrefixPath"] as? String {
+                let trimmed = rawPref.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+                installPrefix = trimmed.isEmpty ? "/" : "/" + trimmed
+            }
+
+            let (status, out) = runCommandCapture("/usr/bin/lsbom", ["-f", "-l", "-s", bomPath])
+            guard status == 0 && !out.isEmpty else { return nil }
+            let lines = out.split(whereSeparator: \.isNewline).map(String.init)
+            let parsed = (installPrefix, lines)
+            bomOutputCache[baseName] = parsed
+            return parsed
+        }
+
+        func resolveBOMLine(_ rawLine: String, prefix: String) -> String? {
+            var rel = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rel.isEmpty || rel == "." { return nil }
+            if rel.hasPrefix("./") {
+                rel.removeFirst(2)
+            } else if rel.hasPrefix("/") {
+                rel.removeFirst()
+            }
+            guard !rel.isEmpty else { return nil }
+            let joined = prefix == "/" ? ("/" + rel) : (prefix + "/" + rel)
+            return (joined as NSString).standardizingPath
+        }
+
+        // Verify vendor-prefix candidate BOMs by checking if they actually installed the selected .app
+        let appMarkerPrefix = appCanon + "/"
+        for candidateBase in vendorCandidateBOMs where !matchedBaseNames.contains(candidateBase) {
+            guard let bom = readBOM(baseName: candidateBase) else { continue }
+            let installsTargetApp = bom.lines.contains { line in
+                guard let resolved = resolveBOMLine(line, prefix: bom.prefix) else { return false }
+                return resolved == metadata.appURL.path
+                    || resolved.hasPrefix(metadata.appURL.path + "/")
+                    || resolved.hasPrefix(appMarkerPrefix)
+            }
+            if installsTargetApp {
+                matchedBaseNames.insert(candidateBase)
+            }
+        }
+
+        for baseName in matchedBaseNames.sorted() {
+            let bomPath = (receiptsDir as NSString).appendingPathComponent(baseName + ".bom")
+            let plistPath = (receiptsDir as NSString).appendingPathComponent(baseName + ".plist")
+            if fm.fileExists(atPath: bomPath) {
+                addFileItem(bomPath, .receipt)
+            }
+            if fm.fileExists(atPath: plistPath) {
+                addFileItem(plistPath, .receipt)
+            }
+
+            guard let bom = readBOM(baseName: baseName) else { continue }
+
+            // Track which .app bundles have their root Contents/Info.plist inside this BOM
+            var ownedAppsInBOM = Set<String>()
+            var resolvedPaths: [String] = []
+            resolvedPaths.reserveCapacity(bom.lines.count)
+
+            for line in bom.lines {
+                guard let full = resolveBOMLine(line, prefix: bom.prefix) else { continue }
+                resolvedPaths.append(full)
+                if full.hasSuffix(".app/Contents/Info.plist") {
+                    let appRoot = String(full.dropLast("/Contents/Info.plist".count))
+                    ownedAppsInBOM.insert(appRoot)
+                }
+            }
+
+            for fullPath in resolvedPaths {
+                // Quick skip if already under target app or already-captured directory
+                if fullPath == metadata.appURL.path || fullPath.hasPrefix(metadata.appURL.path + "/") {
+                    continue
+                }
+                let canon = canonicalKey(fullPath)
+                if isCoveredByCapturedDir(canon) { continue }
+
+                let targetPath = collapseBOMBundlePath(fullPath, ownedAppsInBOM: ownedAppsInBOM)
+                guard isSafeTargetPath(targetPath, home: home, protectedContainers: protectedContainers) else {
+                    continue
+                }
+                let targetCanon = canonicalKey(targetPath)
+                if isCoveredByCapturedDir(targetCanon) { continue }
+
+                if fm.fileExists(atPath: targetPath) || (try? fm.attributesOfItem(atPath: targetPath)) != nil {
+                    let cat: RemnantCategory = (targetPath.contains("/LaunchAgents/")
+                        || targetPath.contains("/LaunchDaemons/")
+                        || targetPath.contains("/PrivilegedHelperTools/")) ? .service : .library
+                    addFileItem(targetPath, cat)
+                }
+            }
+        }
+    }
+
+    private static func collapseBOMBundlePath(_ fullPath: String, ownedAppsInBOM: Set<String>) -> String {
+        let components = fullPath.split(separator: "/").map(String.init)
+        var built = ""
+        for comp in components {
+            built += "/" + comp
+            let ext = (comp as NSString).pathExtension.lowercased()
+            guard bundleExtensions.contains(ext) else { continue }
+            if ext == "app" {
+                // Only collapse to a .app if this BOM actually installed that .app itself
+                if ownedAppsInBOM.contains(built) {
+                    return built
+                }
+                continue
+            }
+            return built
+        }
+        return fullPath
+    }
+
     private static func plistReferencesApp(
         atPath plistPath: String,
-        lowerID: String?,
-        helperIDs: Set<String>,
-        appRawPath: String,
-        appResolvedPath: String
+        profile: TokenProfile,
+        appRawLower: String,
+        appResolvedLower: String,
+        capturedLowerDirs: [String]
     ) -> Bool {
         guard let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any] else { return false }
-        if let label = (dict["Label"] as? String)?.lowercased() {
-            if let id = lowerID, (label == id || label.hasPrefix(id + ".")) { return true }
-            if helperIDs.contains(label) { return true }
+        if let label = (dict["Label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !label.isEmpty, profile.matchesApp(label) {
+            return true
         }
         if let assoc = dict["AssociatedBundleIdentifiers"] {
             let ids: [String]
             if let single = assoc as? String { ids = [single] }
             else if let arr = assoc as? [String] { ids = arr }
             else { ids = [] }
-            if let id = lowerID, ids.contains(where: { $0.lowercased() == id }) { return true }
+            if ids.contains(where: { profile.matchesApp($0) }) { return true }
         }
-        var args: [String] = []
-        if let prog = dict["Program"] as? String { args.append(prog) }
-        if let progArgs = dict["ProgramArguments"] as? [String] { args.append(contentsOf: progArgs) }
-        for arg in args {
+        var execCandidates: [String] = []
+        if let prog = dict["Program"] as? String { execCandidates.append(prog) }
+        if let progArgs = dict["ProgramArguments"] as? [String] {
+            for arg in progArgs where arg.contains("/") {
+                execCandidates.append(arg)
+            }
+        }
+        for arg in execCandidates {
             let l = arg.lowercased()
-            if l.contains(appRawPath) || l.contains(appResolvedPath) { return true }
-            for helper in helperIDs where l.hasSuffix("/" + helper) { return true }
+            if l.contains(appRawLower) || l.contains(appResolvedLower) { return true }
+            for dir in capturedLowerDirs where l.hasPrefix(dir + "/") { return true }
+            for bid in profile.allBundleIDs where l.hasSuffix("/" + bid) { return true }
         }
         return false
     }
 
-    private static func scanVarFolders(matchesName: (String) -> Bool, addFileItem: (String) -> Void) {
+    private static func scanVarFolders(matchesItem: (String) -> Bool, addFileItem: (String) -> Void) {
         let fm = FileManager.default
         let base = "/private/var/folders"
         guard let buckets = try? fm.contentsOfDirectory(atPath: base) else { return }
@@ -376,7 +1288,7 @@ enum DeepScanner {
                     let targetDir = (hPath as NSString).appendingPathComponent(sub)
                     guard let items = try? fm.contentsOfDirectory(atPath: targetDir) else { continue }
                     for item in items where item != ".DS_Store" {
-                        if matchesName(item) {
+                        if matchesItem(item) {
                             addFileItem((targetDir as NSString).appendingPathComponent(item))
                         }
                     }
@@ -422,14 +1334,25 @@ enum RemovalEngine {
     }
 
     private static let forbiddenExactPaths: Set<String> = [
-        "", "/", "/Applications", "/Library", "/System", "/Users", "/var", "/private", "/private/var",
-        NSHomeDirectory(), (NSHomeDirectory() as NSString).appendingPathComponent("Library")
+        "", "/", "/Applications", "/Applications/Utilities", "/Library", "/System", "/Users",
+        "/var", "/private", "/private/var", "/usr", "/usr/bin", "/usr/sbin", "/usr/lib",
+        "/usr/local", "/usr/local/bin", "/usr/local/lib", "/usr/local/share",
+        "/bin", "/sbin", "/etc", "/private/etc", "/tmp", "/private/tmp", "/opt",
+        NSHomeDirectory(), (NSHomeDirectory() as NSString).appendingPathComponent("Library"),
+        (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
     ]
 
     private static func isSafeToDelete(_ path: String) -> Bool {
         let trimmed = (path as NSString).standardizingPath
         if forbiddenExactPaths.contains(trimmed) { return false }
-        if trimmed.hasPrefix("/System/") { return false }
+        if trimmed.hasPrefix("/System/")
+            || trimmed.hasPrefix("/usr/bin/")
+            || trimmed.hasPrefix("/usr/sbin/")
+            || trimmed.hasPrefix("/usr/lib/")
+            || trimmed.hasPrefix("/bin/")
+            || trimmed.hasPrefix("/sbin/") {
+            return false
+        }
         let comps = trimmed.split(separator: "/")
         return comps.count >= 2
     }
@@ -797,7 +1720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             backing: .buffered,
             defer: false
         )
-        window.title = "Kazıgeç v0.1"
+        window.title = "Kazıgeç v0.2"
         window.minSize = NSSize(width: 680, height: 440)
         window.center()
 
