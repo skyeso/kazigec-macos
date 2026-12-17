@@ -2,3 +2,4 @@ build/
 *.zip
 *.iconset/
 .DS_Store
+cache/

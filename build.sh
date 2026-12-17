@@ -12,12 +12,12 @@ cp Info.plist "$APP_DIR/Contents/Info.plist"
 cp AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 printf "APPL????" > "$APP_DIR/Contents/PkgInfo"
 
-swiftc -O \
+swiftc -module-cache-path "$PWD/cache" -O \
     -target "${ARCH}-apple-macos12.0" \
     -framework Cocoa \
     -framework UniformTypeIdentifiers \
-    Sources/main.swift \
+    Sources/main.swift Sources/Background.swift \
     -o "$APP_DIR/Contents/MacOS/Kazigec"
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "$APP_DIR"
 echo "Build complete: $APP_DIR"
