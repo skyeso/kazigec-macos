@@ -1426,13 +1426,6 @@ enum RemovalEngine {
                 continue
             }
 
-            do {
-                try fm.removeItem(atPath: path)
-                deletedCount += 1
-                freedBytes += item.sizeBytes
-            } catch {
-                errors.append(error.localizedDescription)
-            }
         }
 
         // 4. Single elevated root command via osascript (Touch ID / Password once)
@@ -1464,6 +1457,19 @@ enum RemovalEngine {
             if status != 0 && rootQueuedFiles.contains(where: { fm.fileExists(atPath: $0.path) }) {
                 let cleanErr = output.trimmingCharacters(in: .whitespacesAndNewlines)
                 errors.append(cleanErr.isEmpty ? "Yönetici yetkisi verilmedi, sistem dosyaları atlandı." : cleanErr)
+            }
+        }
+
+        if !errors.isEmpty {return Result(deletedCount:deletedCount,freedBytes:freedBytes,errors:errors)}
+        for item in selected {
+            guard let path = item.filePath, !item.requiresRootHint || path.hasPrefix(home+"/") else {continue}
+            guard Guardrail.treeSafe(path) else {errors.append("Dosya değişti: "+path);continue}
+            do {
+                try fm.removeItem(atPath: path)
+                deletedCount += 1
+                freedBytes += item.sizeBytes
+            } catch {
+                errors.append(error.localizedDescription)
             }
         }
 
@@ -1699,6 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         let query = queryField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
         items = []
         tableView.reloadData()
+        cleanButton.isEnabled = false
         totalSizeLabel.stringValue = ""
         if !query.isEmpty && ResidueSearch.key(query).isEmpty {
             countLabel.stringValue = "Uygulama veya üretici adı girin"
@@ -1730,8 +1737,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         dropZone.isHidden = listing
         for c in [queryField,searchButton,autoButton] as [NSControl] {c.isHidden = !finding}
         toggleAllCheckbox.isHidden = finding
-        cleanButton.isHidden = finding
-        tableView.tableColumns[0].isHidden = finding
+        cleanButton.isHidden = false
+        tableView.tableColumns[0].isHidden = false
         filters.isHidden = !background
         refresh.isHidden = !background
         orphanButton.isHidden = !background
@@ -1750,6 +1757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         tableView.tableColumns[3].title = listing ? "Boyut" : "Boyut"
         cleanButton.title = listing ? "Seçilenleri Temizle" : "Temizle (Kökten Kazı)"
         if finding {
+            cleanButton.title = "Seçilenleri Sil"
             tableView.tableColumns[1].title = "Tür"
             tableView.tableColumns[2].title = "Eşleşen öğeler"
             findFiles()
@@ -1796,15 +1804,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     private func cleanServices() {
+        let deletingFiles = finding
         let snapshot = items.filter{$0.isSelected}
         guard !snapshot.isEmpty else {return}
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "Seçilen kayıtlar silinsin mi?"
         alert.informativeText = "Servisler durdurulacak. Destek klasörleri korunacak. Ana uygulama eşleşmesi tahminidir."
-        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:490,height:120))
+        if deletingFiles {
+            alert.messageText = String(snapshot.count)+" öğe kalıcı olarak silinsin mi?"
+            alert.informativeText = "Seçilen klasörler tüm içerikleriyle silinir. Bazı dosyaları başka uygulamalar kullanıyor olabilir."
+            if snapshot.contains(where:{$0.category == .service}) {alert.informativeText += " Seçilen servisler durdurulur."}
+            if snapshot.contains(where:{$0.requiresRootHint}) {alert.informativeText += " Yönetici izni gerekir."}
+        }
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:520,height:180))
         let view = NSTextView(frame:scroll.bounds)
         view.isEditable = false
+        view.textContainer?.widthTracksTextView = true
+        view.font = .monospacedSystemFont(ofSize:12,weight:.regular)
         view.isVerticallyResizable = true
         view.string = snapshot.compactMap{$0.filePath}.joined(separator:"\n")
         scroll.documentView = view
@@ -1816,10 +1833,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             guard response == .alertSecondButtonReturn else {return}
             self.setBusy(true,statusText:"Temizleniyor…")
             DispatchQueue.global(qos:.userInitiated).async {
-                let result = RemovalEngine.execute(metadata:nil,items:snapshot)
+                let result = deletingFiles ? ResidueSearch.remove(snapshot) : RemovalEngine.execute(metadata:nil,items:snapshot)
                 DispatchQueue.main.async {
                     self.saved.removeAll{item in snapshot.contains{$0.filePath == item.filePath && !FileManager.default.fileExists(atPath:item.filePath ?? "")}}
-                    self.reloadServices()
+                    if deletingFiles {
+                        self.items.removeAll{!FileManager.default.fileExists(atPath:$0.displayPath)}
+                        self.setBusy(false,statusText:String(self.items.count)+" eşleşme")
+                        self.tableView.reloadData()
+                        self.updateFooter()
+                        if result.errors.isEmpty {
+                            self.showAlert(style:.informational,title:"Silme tamamlandı",message:String(result.deletedCount)+" öğe silindi.")
+                        }
+                    } else {self.reloadServices()}
                     if !result.errors.isEmpty {self.showAlert(style:.warning,title:"Temizlik tamamlanamadı",message:result.errors.joined(separator:"\n"))}
                 }
             }
@@ -1875,7 +1900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             backing: .buffered,
             defer: false
         )
-        window.title = "Kazıgeç v0.3"
+        window.title = "Kazıgeç v0.3.1"
         window.minSize = NSSize(width: 820, height: 440)
         window.center()
 
@@ -2118,7 +2143,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     @objc private func rowCheckboxToggled(_ sender: NSButton) {
         let row = sender.tag
         guard items.indices.contains(row) else { return }
+        guard !isBusy else {return}
         items[row].isSelected = (sender.state == .on)
+        if finding && items[row].category == .receipt {
+            let base = (items[row].displayPath as NSString).deletingPathExtension
+            for i in items.indices where items[i].category == .receipt && (items[i].displayPath as NSString).deletingPathExtension == base {
+                items[i].isSelected = sender.state == .on
+            }
+            tableView.reloadData()
+        }
         updateFooter()
     }
 
@@ -2129,8 +2162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     @objc private func cleanTapped() {
-        guard !finding else {return}
-        if background && !isBusy {cleanServices();return}
+        if (finding || background) && !isBusy {cleanServices();return}
         guard !isBusy, let metadata = currentMetadata else { return }
         let selected = items.filter { $0.isSelected }
         guard !selected.isEmpty else { return }
@@ -2203,9 +2235,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     private func updateFooter() {
         if finding {
-            cleanButton.isEnabled = false
-            let bytes = items.reduce(Int64(0)){$0+$1.sizeBytes}
-            totalSizeLabel.stringValue = byteFormatter.string(fromByteCount:bytes)+"   ·   Yalnızca inceleme  ·  Eşleşen dosyalar başka uygulamalarla paylaşılabilir."
+            let selected = items.filter{$0.isSelected}
+            cleanButton.isEnabled = !isBusy && !selected.isEmpty
+            let bytes = (selected.isEmpty ? items : selected).reduce(Int64(0)){$0+$1.sizeBytes}
+            let prefix = selected.isEmpty ? "Toplam" : String(selected.count)+" öğe seçildi"
+            totalSizeLabel.stringValue = prefix+" · "+byteFormatter.string(fromByteCount:bytes)
+            if selected.contains(where:{$0.category == .receipt}) {
+                totalSizeLabel.stringValue += " · Kurulum kayıtları birlikte seçilir"
+            }
             return
         }
         let selectedItems = items.filter { $0.isSelected }

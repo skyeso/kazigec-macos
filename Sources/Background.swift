@@ -118,7 +118,7 @@ enum Background {
     }
 }
 
-// Read-only search for products that no longer have an application bundle.
+// Search for products that no longer have an application bundle.
 enum ResidueSearch {
     static let generic:Set<String> = ["app","apps","apple","mac","macos","inc","helper","agent","daemon","system","library","login","com","net","org","io","dev","github","group","shared","application support","support","user","cache","caches","preferences","logs","update","updater","service","services","software","tools","local","data","plugin","plugins","team","common","default","private","public","installer","install","company","corp","ltd","llc","application"]
     static func key(_ raw:String)->String {
@@ -198,5 +198,35 @@ enum ResidueSearch {
             if a.sizeBytes != b.sizeBytes {return a.sizeBytes > b.sizeBytes}
             return a.displayPath < b.displayPath
         }
+    }
+}
+
+extension ResidueSearch {
+    static func conflict(_ selected:[RemnantItem], services:[RemnantItem])->String? {
+        let paths = Set(selected.compactMap{$0.filePath})
+        for service in services {
+            guard let file = service.filePath else {continue}
+            if paths.contains(file) {
+                if service.active && file.hasPrefix("/Library/PrivilegedHelperTools/") {
+                    return "Çalışan yardımcı servisi önce durdurun: "+service.serviceLabel
+                }
+                continue
+            }
+            let plist = NSDictionary(contentsOfFile:file)
+            let args = plist?["ProgramArguments"] as? [String] ?? []
+            let programs = args + [plist?["Program"] as? String,service.support].compactMap{$0}
+            for path in paths where programs.contains(where:{$0 == path || $0.hasPrefix(path+"/")}) {
+                return "Bu konumu kullanan servisi de seçin veya klasörün seçimini kaldırın.\n\n"+service.serviceLabel+"\n"+path
+            }
+        }
+        return nil
+    }
+
+    static func remove(_ rows:[RemnantItem])->RemovalEngine.Result {
+        let selected = rows.filter{$0.isSelected}
+        if let reason = conflict(selected,services:Background.scan()) {
+            return .init(deletedCount:0,freedBytes:0,errors:[reason])
+        }
+        return RemovalEngine.execute(metadata:nil,items:selected)
     }
 }
