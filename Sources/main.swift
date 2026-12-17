@@ -52,6 +52,14 @@ struct RemnantItem {
     var serviceApp = ""
     var linkedApp = false
     var missingFile = false
+    var selectable:Bool { filePath != nil || systemAction != nil }
+    var kind:String {
+        if !serviceLabel.isEmpty && category != .service {return serviceLabel}
+        guard category == .library, let p = filePath else {return category.rawValue}
+        return (p as NSString).deletingLastPathComponent.split(separator:"/").reversed().compactMap {
+            ["Application Support":"Destek","Caches":"Önbellek","Preferences":"Tercih","Logs":"Günlük","Containers":"Kapsayıcı","Group Containers":"Grup","WebKit":"Web verisi","Saved Application State":"Oturum","Application Scripts":"Betik"][String($0)]
+        }.first ?? category.rawValue
+    }
 }
 
 struct AppMetadata {
@@ -240,7 +248,7 @@ enum DeepScanner {
         return found
     }
 
-    private struct CodeSignInfo {
+    struct CodeSignInfo {
         let teamID: String
         let authorityDeveloper: String
     }
@@ -262,7 +270,7 @@ enum DeepScanner {
         }
     }
 
-    private static func extractCodeSignInfo(for appURL: URL) -> CodeSignInfo {
+    static func extractCodeSignInfo(for appURL: URL) -> CodeSignInfo {
         let (_, output) = runCommandCapture("/usr/bin/codesign", ["-dv", "--verbose=2", appURL.path])
         var teamID = ""
         var authorityDev = ""
@@ -727,10 +735,10 @@ enum DeepScanner {
         return true
     }
 
-    static func scan(metadata: AppMetadata) -> [RemnantItem] {
+    static func scan(metadata: AppMetadata, signature: CodeSignInfo? = nil) -> [RemnantItem] {
         let fm = FileManager.default
         let home = NSHomeDirectory()
-        let codeSign = extractCodeSignInfo(for: metadata.appURL)
+        let codeSign = signature ?? extractCodeSignInfo(for: metadata.appURL)
         let profile = TokenProfile.build(from: metadata, codeSign: codeSign)
 
         let twoLevelSubfolders = [
@@ -805,7 +813,9 @@ enum DeepScanner {
             return false
         }
 
+        let appRoot = canonicalKey(for:metadata.appURL.path)
         func addFileItem(path: String, category: RemnantCategory) {
+            if category != .appBundle && appRoot.hasPrefix(canonicalKey(for:path)+"/") {return}
             guard Guardrail.treeSafe(path), isSafeTargetPath(path, home: home, protectedContainers: protectedContainers) else { return }
             let key = canonicalKey(for: path)
             guard !seenCanonical.contains(key), !isCoveredByCapturedDir(key) else { return }
@@ -871,7 +881,7 @@ enum DeepScanner {
 
                 if isVendorMatch && !profile.hasSiblingVendorApp && dirPath.hasSuffix("/Application Support") {
                     addFileItem(path: fullPath, category: category)
-                    if let i = results.firstIndex(where:{$0.filePath == fullPath}) {results[i].isSelected = false}
+                    if let i = results.firstIndex(where:{$0.filePath == fullPath}) {results[i].isSelected = isAppMatch}
                     continue
                 }
                 if isVendorMatch {
@@ -1042,6 +1052,59 @@ enum DeepScanner {
             isCoveredByCapturedDir: isCoveredByCapturedDir,
             addFileItem: addFileItem
         )
+
+        // A scoped lookup never falls back to scanning unrelated orphan services.
+        let direct = profile.appTokens.union([profile.lowerID]).map{ResidueSearch.key($0)}.filter{!$0.isEmpty}
+        var search = Set(direct)
+        search.formUnion(profile.allBundleIDs.filter{$0.contains(".") && !Guardrail.blocked($0)})
+        if !profile.hasSiblingVendorApp {
+            for token in profile.vendorTokens {
+                search.formUnion(ResidueSearch.aliases(ResidueSearch.key(token)))
+            }
+        }
+        let extra = ResidueSearch.scan(metadata.title,scopedKeys:search)
+        for var match in extra {
+            guard let path = match.filePath else {
+                if match.category == .systemRecord {
+                    results.append(RemnantItem(category:.systemRecord,displayPath:match.serviceApp+" · "+match.displayPath,filePath:nil,systemAction:nil,sizeBytes:0,requiresRootHint:false,isSelected:false,serviceLabel:"Salt okunur"))
+                }
+                continue
+            }
+            guard isSafeTargetPath(path,home:home,protectedContainers:protectedContainers) else {continue}
+            let key = canonicalKey(for:path)
+            if let temp = path.range(of:"/var/folders/"), path[temp.upperBound...].contains("/T/"),
+               match.serviceLabel == "Günlük" || match.serviceLabel == "Geçici" {
+                // Keep the safe log-only action even if the traditional scanner matched a parent.
+                let parent = (key as NSString).deletingLastPathComponent
+                if capturedDirectories.contains(parent), parent.hasSuffix("/T") == false {
+                    results.removeAll{$0.filePath.map(canonicalKey(for:)) == parent && $0.category == .library}
+                    capturedDirectories.remove(parent)
+                    seenCanonical.remove(parent)
+                }
+            }
+            if seenCanonical.contains(key) {
+                // Preserve the specialized, nonrecursive deletion rule even for duplicates.
+                if ["Geçici","Boş klasör","Günlük","Yardımcı"].contains(match.serviceLabel),
+                   let index = results.firstIndex(where:{$0.filePath.map(canonicalKey(for:)) == key}),
+                   results[index].category != .appBundle {
+                    match.isSelected = results[index].isSelected || match.serviceLabel == "Boş klasör"
+                    results[index] = match
+                }
+                continue
+            }
+            guard !isCoveredByCapturedDir(key), !seenCanonical.contains(where:{$0.hasPrefix(key+"/")}) else {continue}
+            let leaf = (path as NSString).lastPathComponent
+            let certain = profile.matchesApp(leaf) || profile.allBundleIDs.contains(ResidueSearch.key(leaf))
+            match.isSelected = certain || (!profile.hasSiblingVendorApp && ["Geçici","Boş klasör","Günlük"].contains(match.serviceLabel))
+            if match.serviceLabel == "Yardımcı" {
+                let helper = AdditionalResidues.identity(path)
+                let helperID = helper?.0 ?? ""
+                match.isSelected = profile.allBundleIDs.contains(helperID.lowercased()) ||
+                    (!profile.hasSiblingVendorApp && !profile.teamID.isEmpty && helper?.2.lowercased() == profile.teamID)
+            }
+            seenCanonical.insert(key)
+            results.append(match)
+        }
 
         // Sort filesystem remnants cleanly before appending Layer 5
         results.sort {
@@ -1279,6 +1342,8 @@ enum DeepScanner {
                     let targetDir = (hPath as NSString).appendingPathComponent(sub)
                     guard let items = try? fm.contentsOfDirectory(atPath: targetDir) else { continue }
                     for item in items where item != ".DS_Store" {
+                        if sub == "T", matchesItem(item), let files = try? fm.contentsOfDirectory(atPath:targetDir+"/"+item),
+                           files.contains(where:{$0.lowercased().hasSuffix(".log")}) {continue}
                         if matchesItem(item) {
                             addFileItem((targetDir as NSString).appendingPathComponent(item))
                         }
@@ -1436,8 +1501,11 @@ enum RemovalEngine {
                 let canonical = String(st.st_dev)+":"+String(st.st_ino)
                 rootShellParts.insert("test \"$(/usr/bin/stat -f %d:%i "+shellQuote(entry.path)+")\" = "+shellQuote(canonical)+" || exit 1",at:0)
             }
-            let quotedPaths = rootQueuedFiles.map { shellQuote($0.path) }.joined(separator: " ")
-            rootShellParts.append("/bin/rm -rf -- \(quotedPaths)")
+            let empty = Set(selected.filter{$0.serviceLabel == "Boş klasör"}.compactMap{$0.filePath})
+            for entry in rootQueuedFiles {
+                let command = empty.contains(entry.path) ? "/bin/rmdir " : "/bin/rm -rf -- "
+                rootShellParts.append(command + shellQuote(entry.path) + " || exit 1")
+            }
         }
 
         if !rootShellParts.isEmpty {
@@ -1465,7 +1533,17 @@ enum RemovalEngine {
             guard let path = item.filePath, !item.requiresRootHint || path.hasPrefix(home+"/") else {continue}
             guard Guardrail.treeSafe(path) else {errors.append("Dosya değişti: "+path);continue}
             do {
-                try fm.removeItem(atPath: path)
+                if item.serviceLabel == "Boş klasör" {
+                    guard rmdir(path) == 0 else {throw CocoaError(.fileWriteUnknown)}
+                } else if item.serviceLabel == "Geçici" {
+                    guard AdditionalResidues.logOnly(path) else {throw CocoaError(.fileWriteUnknown)}
+                    for entry in try fm.contentsOfDirectory(atPath:path) {
+                        guard entry.lowercased().hasSuffix(".log"), unlink(path+"/"+entry) == 0 else {throw CocoaError(.fileWriteUnknown)}
+                    }
+                    guard rmdir(path) == 0 else {throw CocoaError(.fileWriteUnknown)}
+                } else if item.serviceLabel == "Günlük" {
+                    guard unlink(path) == 0 else {throw CocoaError(.fileWriteUnknown)}
+                } else {try fm.removeItem(atPath: path)}
                 deletedCount += 1
                 freedBytes += item.sizeBytes
             } catch {
@@ -1479,9 +1557,13 @@ enum RemovalEngine {
             switch action {
             case .resetTCC(let bid):
                 let (code, _) = runProcess("/usr/bin/tccutil", ["reset", "All", bid])
-                if code == 0 { deletedCount += 1 }
+                if code == 0 { deletedCount += 1 } else { errors.append("Gizlilik izinleri sıfırlanamadı · "+bid) }
             case .deleteDefaults(let bid):
-                _ = runProcess("/usr/bin/defaults", ["delete", bid])
+                let (status, _) = runProcess("/usr/bin/defaults", ["delete", bid])
+                if status != 0 && runProcess("/usr/bin/defaults",["read",bid]).0 == 0 {
+                    errors.append("Tercihler temizlenemedi · "+bid)
+                    continue
+                }
                 CFPreferencesAppSynchronize(bid as CFString)
                 deletedCount += 1
             }
@@ -1751,7 +1833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         size.width = listing ? 112 : 95
         tableView.tableColumns[2].minWidth = 260
         tableView.sizeToFit()
-        tableView.rowHeight = listing ? 62 : 28
+        tableView.rowHeight = listing ? 62 : 42
         tableView.tableColumns[1].title = listing ? "Durum" : "Kategori"
         tableView.tableColumns[2].title = listing ? "Uygulama ve servis" : "Dosya Yolu / İşlem"
         tableView.tableColumns[3].title = listing ? "Boyut" : "Boyut"
@@ -1837,7 +1919,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 DispatchQueue.main.async {
                     self.saved.removeAll{item in snapshot.contains{$0.filePath == item.filePath && !FileManager.default.fileExists(atPath:item.filePath ?? "")}}
                     if deletingFiles {
-                        self.items.removeAll{!FileManager.default.fileExists(atPath:$0.displayPath)}
+                        self.items.removeAll{$0.filePath != nil && !FileManager.default.fileExists(atPath:$0.displayPath)}
                         self.setBusy(false,statusText:String(self.items.count)+" eşleşme")
                         self.tableView.reloadData()
                         self.updateFooter()
@@ -1900,7 +1982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             backing: .buffered,
             defer: false
         )
-        window.title = "Kazıgeç v0.3.1"
+        window.title = "Kazıgeç v0.3.4"
         window.minSize = NSSize(width: 820, height: 440)
         window.center()
 
@@ -1997,7 +2079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         tableView.addTableColumn(colCat)
         tableView.addTableColumn(colPath)
         tableView.addTableColumn(colSize)
-        tableView.rowHeight = 28
+        tableView.rowHeight = 42
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
         tableView.style = .inset
@@ -2133,7 +2215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     @objc private func toggleAllChanged() {
         let shouldSelect = (toggleAllCheckbox.state == .on)
-        for i in items.indices {
+        for i in items.indices where items[i].selectable {
             items[i].isSelected = shouldSelect
         }
         tableView.reloadData()
@@ -2145,7 +2227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         guard items.indices.contains(row) else { return }
         guard !isBusy else {return}
         items[row].isSelected = (sender.state == .on)
-        if finding && items[row].category == .receipt {
+        if items[row].category == .receipt {
             let base = (items[row].displayPath as NSString).deletingPathExtension
             for i in items.indices where items[i].category == .receipt && (items[i].displayPath as NSString).deletingPathExtension == base {
                 items[i].isSelected = sender.state == .on
@@ -2164,7 +2246,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     @objc private func cleanTapped() {
         if (finding || background) && !isBusy {cleanServices();return}
         guard !isBusy, let metadata = currentMetadata else { return }
-        let selected = items.filter { $0.isSelected }
+        let allRows = items
+        let selected = allRows.filter { $0.isSelected && $0.selectable }
         guard !selected.isEmpty else { return }
 
         let totalBytes = selected.reduce(Int64(0)) { $0 + $1.sizeBytes }
@@ -2174,48 +2257,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         alert.alertStyle = .critical
         alert.messageText = "\"\(metadata.title)\" kökten kazınsın mı?"
         alert.informativeText = "Seçili \(selected.count) öğe (\(sizeStr)) sistemden kalıcı olarak silinecek, açıksa uygulama kapatılacak ve seçili servis/izin kayıtları sıfırlanacak."
+        alert.informativeText += "\nDerin doğrulama, seçilen yolları ve uygulama kimliğine ait yeni kullanıcı önbelleklerini, günlükleri, tercihleri ve oturum durumunu tekrar temizler. Seçilmeyenler korunur."
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:520,height:220))
+        let paths = NSTextView(frame:scroll.bounds)
+        paths.isEditable = false
+        paths.isVerticallyResizable = true
+        paths.textContainer?.widthTracksTextView = true
+        paths.font = .monospacedSystemFont(ofSize:12,weight:.regular)
+        paths.string = selected.map{ $0.kind + ($0.requiresRootHint ? " · Yönetici" : "") + "\n" + $0.displayPath }.joined(separator:"\n\n")
+        scroll.documentView = paths
+        scroll.hasVerticalScroller = true
+        alert.accessoryView = scroll
         let confirmBtn = alert.addButton(withTitle: "Kökten Kazı")
         confirmBtn.hasDestructiveAction = true
         alert.addButton(withTitle: "Vazgeç")
 
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self = self else { return }
-            self.performRemoval(metadata: metadata)
+            self.performRemoval(metadata: metadata, snapshot:allRows)
         }
     }
 
-    private func performRemoval(metadata: AppMetadata) {
-        let snapshot = items
+    private func performRemoval(metadata: AppMetadata, snapshot:[RemnantItem]) {
         setBusy(true, statusText: "\"\(metadata.title)\" kaldırılıyor…")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let res = RemovalEngine.execute(metadata: metadata, items: snapshot)
+            let context = DeepVerification.Context(metadata,snapshot)
+            let res = ResidueSearch.remove(snapshot,metadata:metadata)
+            DispatchQueue.main.async { [weak self] in
+                self?.countLabel.stringValue = "Derin doğrulama · Kalan öğeler taranıyor…"
+            }
+            let report = DeepVerification.verify(context,initial:res)
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                let fm = FileManager.default
-                self.items.removeAll { item in
-                    guard item.isSelected else { return false }
-                    if let path = item.filePath {
-                        return !fm.fileExists(atPath: path) && (try? fm.attributesOfItem(atPath: path)) == nil
-                    }
-                    return true
-                }
-                if self.items.isEmpty {
+                guard let self = self else {return}
+                self.items = report.remaining
+                if !self.items.contains(where:{$0.selectable}) {
                     self.currentMetadata = nil
                     self.dropZone.updateSelectedApp(nil)
                 }
-                self.setBusy(false, statusText: self.items.isEmpty ? "Temizlik tamamlandı" : "\(self.items.count) kalan öğe")
+                self.setBusy(false,statusText:"Derin doğrulama · "+String(report.reasons.count)+" bulgu")
                 self.tableView.reloadData()
                 self.updateFooter()
-
-                let freedStr = self.byteFormatter.string(fromByteCount: res.freedBytes)
-                var msg = "\(res.deletedCount) öğe kaldırıldı, toplam \(freedStr) alan açıldı."
-                if !res.errors.isEmpty {
-                    msg += "\n\nNot: \(res.errors.joined(separator: "\n"))"
-                }
-                self.showAlert(style: .informational, title: "Temizlik Tamamlandı", message: msg)
+                self.showVerification(report)
             }
         }
+    }
+
+    private func showVerification(_ report:DeepVerification.Report) {
+        let alert = NSAlert()
+        let clean = report.errors.isEmpty && report.reasons.isEmpty
+        alert.alertStyle = report.errors.isEmpty ? .informational : .warning
+        alert.messageText = clean ? "Derin doğrulama · Kalıntı bulunamadı" : "Derin doğrulama · İnceleme raporu"
+        alert.informativeText = "Tamamlanan işlem: "+String(report.deleted)+" · "+byteFormatter.string(fromByteCount:report.bytes)+"\nEk temizlik: "+String(report.retried)+" · Bulgu: "+String(report.reasons.count)+"\nSonuçlar erişilebilen konumlarla sınırlıdır."
+        if !clean {
+            let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:520,height:230))
+            let text = NSTextView(frame:scroll.bounds)
+            text.isEditable = false
+            text.isVerticallyResizable = true
+            text.textContainer?.widthTracksTextView = true
+            text.font = .systemFont(ofSize:13)
+            text.string = (report.reasons + report.errors.map{"Hata · "+$0}).joined(separator:"\n\n")
+            scroll.documentView = text
+            scroll.hasVerticalScroller = true
+            alert.accessoryView = scroll
+        }
+        alert.addButton(withTitle:"Tamam")
+        alert.beginSheetModal(for:window)
     }
 
     private func setBusy(_ busy: Bool, statusText: String) {
@@ -2245,15 +2352,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             }
             return
         }
+        let available = items.filter{$0.selectable}
         let selectedItems = items.filter { $0.isSelected }
         let totalBytes = selectedItems.reduce(Int64(0)) { $0 + $1.sizeBytes }
-        totalSizeLabel.stringValue = "Seçili Boyut: \(byteFormatter.string(fromByteCount: totalBytes))  (\(selectedItems.count)/\(items.count) öğe)"
+        totalSizeLabel.stringValue = "Seçili Boyut: \(byteFormatter.string(fromByteCount: totalBytes))  (\(selectedItems.count)/\(available.count) öğe)"
 
         orphanButton.isEnabled = background && !isBusy && items.contains{$0.orphan}
-        toggleAllCheckbox.isEnabled = !items.isEmpty && !isBusy
-        if items.isEmpty {
+        toggleAllCheckbox.isEnabled = !available.isEmpty && !isBusy
+        if available.isEmpty {
             toggleAllCheckbox.state = .off
-        } else if selectedItems.count == items.count {
+        } else if selectedItems.count == available.count {
             toggleAllCheckbox.state = .on
         } else if selectedItems.isEmpty {
             toggleAllCheckbox.state = .off
@@ -2261,7 +2369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             toggleAllCheckbox.allowsMixedState = true
             toggleAllCheckbox.state = .mixed
         }
-        if selectedItems.count == items.count || selectedItems.isEmpty {
+        if selectedItems.count == available.count || selectedItems.isEmpty {
             toggleAllCheckbox.allowsMixedState = false
         }
 
@@ -2287,6 +2395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         guard items.indices.contains(row), let colID = tableColumn?.identifier else { return nil }
         let item = items[row]
 
+        if !item.selectable && colID.rawValue == "check" {return nil}
         if (background || finding) && colID.rawValue != "check" {return serviceCell(item,column:colID.rawValue,row:row)}
         switch colID.rawValue {
         case "check":
@@ -2305,7 +2414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
         case "category":
             let cell = NSTableCellView()
-            let badge = NSTextField(labelWithString: " \(item.category.rawValue) ")
+            let badge = NSTextField(labelWithString: " \(item.kind) ")
             badge.font = .systemFont(ofSize: 11, weight: .semibold)
             badge.textColor = item.category.badgeColor
             badge.wantsLayer = true
@@ -2326,8 +2435,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 ? .monospacedSystemFont(ofSize: 11.5, weight: .regular)
                 : .systemFont(ofSize: 12, weight: .medium)
             tf.textColor = .labelColor
-            tf.lineBreakMode = .byTruncatingMiddle
-            tf.toolTip = item.displayPath + (item.support.map{"\nDestek: "+$0} ?? "")
+            tf.usesSingleLineMode = false
+            tf.maximumNumberOfLines = 2
+            tf.lineBreakMode = .byCharWrapping
+            tf.toolTip = (item.requiresRootHint ? "Yönetici izni gerekiyor\n" : "") + item.displayPath + (item.support.map{"\nDestek: "+$0} ?? "")
             tf.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(tf)
             NSLayoutConstraint.activate([
@@ -2441,6 +2552,11 @@ extension AppDelegate {
         cell.addSubview(stack)
         stack.centerYAnchor.constraint(equalTo:cell.centerYAnchor).isActive = true
         if column == "size" {
+            if item.filePath == nil {
+                stack.addArrangedSubview(pill("Bilgi",.secondaryLabelColor))
+                stack.trailingAnchor.constraint(equalTo:cell.trailingAnchor,constant:-6).isActive = true
+                return cell
+            }
             let size = byteFormatter.string(fromByteCount:item.sizeBytes+item.extra)
             let number = label(size,.monospacedDigitSystemFont(ofSize:12,weight:.medium),.secondaryLabelColor)
             number.alignment = .right

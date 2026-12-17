@@ -138,11 +138,11 @@ enum ResidueSearch {
         if components.count >= 3 && keys.contains(String(components[1])) {return true}
         return keys.contains{value == $0 || value.hasPrefix($0+".") || value.hasPrefix($0+" ") || value.hasPrefix($0+"-")}
     }
-    static func scan(_ query:String)->[RemnantItem] {
+    static func scan(_ query:String, scopedKeys:Set<String>? = nil)->[RemnantItem] {
         let fm = FileManager.default
         let services = Background.scan()
-        let automatic = query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
-        var keys = aliases(key(query))
+        let automatic = scopedKeys == nil && query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        var keys = scopedKeys ?? aliases(key(query))
         if automatic {
             for row in services where row.orphan {
                 let parts = row.serviceLabel.split(separator:".")
@@ -151,8 +151,8 @@ enum ResidueSearch {
             }
         }
         if keys.isEmpty && !automatic {return []}
-        var results = [RemnantItem]()
-        var seen = Set<String>()
+        var results = AdditionalResidues.scan(keys,automatic:automatic,services:services)
+        var seen = Set(results.compactMap{$0.filePath})
         func add(_ path:String,_ kind:String,_ name:String,_ category:RemnantCategory = .library,_ running:Bool = false) {
             guard !seen.contains(path), Guardrail.treeSafe(path) else {return}
             seen.insert(path)
@@ -191,7 +191,7 @@ enum ResidueSearch {
             for ext in ["plist","bom"] {add("/var/db/receipts/"+pkg+"."+ext,"Kurulum",pkg+"."+ext,.receipt)}
         }
         return results.filter{row in
-            guard let p = row.filePath else {return false}
+            guard let p = row.filePath else {return row.category == .systemRecord}
             return !seen.contains{other in p.hasPrefix(other+"/")}
         }.sorted {a,b in
             if a.active != b.active {return a.active}
@@ -222,11 +222,20 @@ extension ResidueSearch {
         return nil
     }
 
-    static func remove(_ rows:[RemnantItem])->RemovalEngine.Result {
+    static func remove(_ rows:[RemnantItem], metadata:AppMetadata? = nil)->RemovalEngine.Result {
         let selected = rows.filter{$0.isSelected}
+        for item in selected {
+            if metadata != nil && item.systemAction != nil {continue}
+            guard let p = item.filePath, Guardrail.treeSafe(p) else {return .init(deletedCount:0,freedBytes:0,errors:["Geçersiz seçim. Yeniden tarayın."])}
+            if item.serviceLabel == "Yardımcı" {
+                guard AdditionalResidues.utilityRoots.contains((p as NSString).deletingLastPathComponent), AdditionalResidues.identity(p) != nil else {return .init(deletedCount:0,freedBytes:0,errors:["Paket imzası doğrulanamadı."])}
+                let running = Background.output("/bin/ps",["-axo","comm="]).components(separatedBy:"\n")
+                if running.contains(where:{$0.hasPrefix(p+"/")}) {return .init(deletedCount:0,freedBytes:0,errors:["Önce yardımcı uygulamayı kapatın."])}
+            }
+        }
         if let reason = conflict(selected,services:Background.scan()) {
             return .init(deletedCount:0,freedBytes:0,errors:[reason])
         }
-        return RemovalEngine.execute(metadata:nil,items:selected)
+        return RemovalEngine.execute(metadata:metadata,items:selected)
     }
 }
