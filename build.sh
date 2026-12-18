@@ -16,7 +16,7 @@ swiftc -module-cache-path "$PWD/cache" -O \
     -target "${ARCH}-apple-macos12.0" \
     -framework Cocoa \
     -framework UniformTypeIdentifiers \
-    Sources/main.swift Sources/Background.swift Sources/AdditionalResidues.swift Sources/Verification.swift \
+    Sources/main.swift Sources/Background.swift Sources/AdditionalResidues.swift Sources/Verification.swift Sources/LoginInventory.swift Sources/Integrations.swift \
     -o "$APP_DIR/Contents/MacOS/Kazigec"
 
 codesign --force --deep --sign - "$APP_DIR"

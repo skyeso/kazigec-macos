@@ -34,6 +34,8 @@ enum RemnantCategory: String {
 enum SystemAction {
     case resetTCC(String)
     case deleteDefaults(String)
+    case removeLogin(String)
+    case cron(String)
 }
 
 struct RemnantItem {
@@ -52,7 +54,11 @@ struct RemnantItem {
     var serviceApp = ""
     var linkedApp = false
     var missingFile = false
-    var selectable:Bool { filePath != nil || systemAction != nil }
+    var loginSource = ""
+    var registration = ""
+    var revealPath:String? = nil
+    var protection:String? = nil
+    var selectable:Bool { protection == nil && (filePath != nil || systemAction != nil) }
     var kind:String {
         if !serviceLabel.isEmpty && category != .service {return serviceLabel}
         guard category == .library, let p = filePath else {return category.rawValue}
@@ -164,7 +170,7 @@ enum DeepScanner {
             case .notAnApp:
                 return "Lütfen geçerli bir macOS uygulama paketi (.app) seçin."
             case .protectedSystemApp:
-                return "Güvenlik nedeniyle macOS sistem uygulamaları (/System, /usr/bin) kaldırılamaz."
+                return "Apple uygulamaları, çalışan Kazıgeç ve korunan konumlar kaldırılamaz."
             case .missingInfoPlist:
                 return "Seçilen uygulamanın Info.plist dosyası okunamadı."
             }
@@ -190,7 +196,7 @@ enum DeepScanner {
         }
 
         let bundleID = (dict["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if Guardrail.blocked(bundleID) || !Guardrail.safe(rawPath) {
+        if Guardrail.blocked(bundleID) || !Guardrail.safe(rawPath) || Integrations.isApple(appURL) || bundleID == Bundle.main.bundleIdentifier {
             throw ScanError.protectedSystemApp
         }
 
@@ -1136,7 +1142,7 @@ enum DeepScanner {
             ))
         }
 
-        return results
+        return Integrations.prepare(results,metadata)
     }
 
     private static func scanReceiptsAndBOM(
@@ -1436,7 +1442,7 @@ enum RemovalEngine {
     }
 
     static func execute(metadata: AppMetadata?, items: [RemnantItem]) -> Result {
-        let selected = items.filter { $0.isSelected }
+        let selected = items.filter { $0.isSelected && $0.selectable }
         guard !selected.isEmpty else { return Result(deletedCount: 0, freedBytes: 0, errors: []) }
 
         let fm = FileManager.default
@@ -1448,11 +1454,27 @@ enum RemovalEngine {
 
         // 1. Terminate running target application
         for item in selected {
+            if let path = item.filePath, item.serviceLabel != "Boş klasör", item.category != .appBundle, Integrations.personal(path) {
+                return Result(deletedCount:0,freedBytes:0,errors:["Kişisel veri içerebilecek konum korundu."])
+            }
             if let path = item.filePath, !Guardrail.treeSafe(path) || !isSafeToDelete(path) {
                 return Result(deletedCount:0,freedBytes:0,errors:["Güvenlik denetimi başarısız. Yeniden tarayın."])
             }
         }
-        if let m = metadata {terminateRunningApp(metadata:m)}
+        let deletingApp = selected.contains{$0.category == .appBundle}
+        let cask = deletingApp ? metadata.flatMap{Integrations.cask($0)} : nil
+        func failure(_ why:String)->Result {Result(deletedCount:deletedCount,freedBytes:freedBytes,errors:errors+[why])}
+        if let app = metadata {
+            if let cask = cask, !cask.safe {return failure("Homebrew kaldırma adımları güvenle doğrulanamadı.")}
+            let duplicate = Integrations.otherCopy(app)
+            for row in selected {
+                if let reason = Integrations.reason(row,app:app,duplicate:duplicate) {return failure(reason)}
+            }
+            if deletingApp {
+                guard let live = try? DeepScanner.readMetadata(for:app.appURL),live.bundleID == app.bundleID else {return failure("Uygulama değişti. Tekrar tarayın.")}
+                guard terminateRunningApp(metadata:app) else {return failure("Uygulama kapanmadı. Çalışmanızı kaydedip uygulamayı kapatın.")}
+            }
+        }
 
         var rootShellParts: [String] = []
         var rootQueuedFiles: [(path: String, size: Int64)] = []
@@ -1478,6 +1500,18 @@ enum RemovalEngine {
             }
         }
 
+        if let app = metadata, deletingApp {
+            for (domain,id) in Integrations.loadedEmbedded(app) {
+                let target = domain+"/"+id
+                if domain == "system" {
+                    let owner = shellQuote(app.appURL.path+"/Contents/")
+                    let guardCommand = "/bin/launchctl print "+shellQuote(target)+" | /usr/bin/grep -Fq -- "+owner+" || exit 1"
+                    rootShellParts.append(guardCommand+"; /bin/launchctl bootout "+shellQuote(target)+" || exit 1")
+                } else if runProcess("/bin/launchctl",["bootout",target]).0 != 0 && runProcess("/bin/launchctl",["print",target]).0 == 0 {
+                    return failure("Gömülü servis durdurulamadı · "+id)
+                }
+            }
+        }
         // 3. Delete user-writable files directly, queue root files
         for item in selected {
             guard let path = item.filePath else { continue }
@@ -1486,6 +1520,7 @@ enum RemovalEngine {
                 continue
             }
 
+            if item.category == .appBundle {continue}
             if item.requiresRootHint && !path.hasPrefix(home+"/") {
                 rootQueuedFiles.append((path, item.sizeBytes))
                 continue
@@ -1493,6 +1528,30 @@ enum RemovalEngine {
 
         }
 
+        if let app = metadata {
+            for item in selected {
+                guard let action = item.systemAction else {continue}
+                switch action {
+                case .resetTCC(let id):
+                    guard Integrations.valid(id), id == app.bundleID || app.embeddedBundleIDs.contains(id) else {return failure("Geçersiz izin hedefi.")}
+                    if runProcess("/usr/bin/tccutil",["reset","All",id]).0 == 0 {deletedCount += 1}
+                    else {errors.append("Gizlilik izni sıfırlanamadı · "+id)}
+                case .deleteDefaults(let id):
+                    guard id == app.bundleID && Integrations.valid(id) else {return failure("Geçersiz tercih hedefi.")}
+                    if runProcess("/usr/bin/defaults",["delete",id]).0 == 0 {deletedCount += 1}
+                    else if runProcess("/usr/bin/defaults",["read",id]).0 == 0 {errors.append("Tercihler temizlenemedi · "+id)}
+                case .removeLogin(let path):
+                    if Integrations.removeLogin(path) {deletedCount += 1}
+                    else {errors.append("Oturum kaydı sistem tarafından kaldırılamadı · "+path)}
+                case .cron(let hash):
+                    if Integrations.removeCron(hash,app) {deletedCount += 1}
+                    else {errors.append("Zamanlama değişti veya yazma izni yok.")}
+                }
+            }
+        }
+        if cask == nil, let app = selected.first(where:{$0.category == .appBundle && $0.requiresRootHint}), let path = app.filePath {
+            rootQueuedFiles.append((path,app.sizeBytes))
+        }
         // 4. Single elevated root command via osascript (Touch ID / Password once)
         if !rootQueuedFiles.isEmpty {
             for entry in rootQueuedFiles {
@@ -1522,14 +1581,19 @@ enum RemovalEngine {
                     freedBytes += entry.size
                 }
             }
-            if status != 0 && rootQueuedFiles.contains(where: { fm.fileExists(atPath: $0.path) }) {
+            if status != 0 {
                 let cleanErr = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                errors.append(cleanErr.isEmpty ? "Yönetici yetkisi verilmedi, sistem dosyaları atlandı." : cleanErr)
+                return failure(cleanErr.isEmpty ? "Yönetici yetkisi verilmedi, sistem dosyaları atlandı." : cleanErr)
             }
         }
 
-        if !errors.isEmpty {return Result(deletedCount:deletedCount,freedBytes:freedBytes,errors:errors)}
+        if let c = cask, let app = metadata {
+            guard Integrations.uninstall(c,app) else {return failure("Homebrew kaldırmayı tamamlayamadı · "+c.token)}
+            deletedCount += 1
+            freedBytes += selected.first{$0.category == .appBundle}?.sizeBytes ?? 0
+        }
         for item in selected {
+            if cask != nil && item.category == .appBundle {continue}
             guard let path = item.filePath, !item.requiresRootHint || path.hasPrefix(home+"/") else {continue}
             guard Guardrail.treeSafe(path) else {errors.append("Dosya değişti: "+path);continue}
             do {
@@ -1551,32 +1615,11 @@ enum RemovalEngine {
             }
         }
 
-        // 5. System Records (tccutil & defaults)
-        for item in selected {
-            guard let action = item.systemAction else { continue }
-            switch action {
-            case .resetTCC(let bid):
-                let (code, _) = runProcess("/usr/bin/tccutil", ["reset", "All", bid])
-                if code == 0 { deletedCount += 1 } else { errors.append("Gizlilik izinleri sıfırlanamadı · "+bid) }
-            case .deleteDefaults(let bid):
-                let (status, _) = runProcess("/usr/bin/defaults", ["delete", bid])
-                if status != 0 && runProcess("/usr/bin/defaults",["read",bid]).0 == 0 {
-                    errors.append("Tercihler temizlenemedi · "+bid)
-                    continue
-                }
-                CFPreferencesAppSynchronize(bid as CFString)
-                deletedCount += 1
-            }
-        }
-
         return Result(deletedCount: deletedCount, freedBytes: freedBytes, errors: errors)
     }
 
-    private static func terminateRunningApp(metadata: AppMetadata) {
+    private static func terminateRunningApp(metadata: AppMetadata) -> Bool {
         var targets: [NSRunningApplication] = []
-        if !metadata.bundleID.isEmpty {
-            targets.append(contentsOf: NSRunningApplication.runningApplications(withBundleIdentifier: metadata.bundleID))
-        }
         let targetAppResolved = metadata.appURL.resolvingSymlinksInPath().path
         for app in NSWorkspace.shared.runningApplications {
             if let bURL = app.bundleURL, bURL.resolvingSymlinksInPath().path == targetAppResolved {
@@ -1590,7 +1633,7 @@ enum RemovalEngine {
             }
         }
 
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else { return true }
         for app in targets where !app.isTerminated {
             app.terminate()
         }
@@ -1598,10 +1641,7 @@ enum RemovalEngine {
             if targets.allSatisfy({ $0.isTerminated }) { break }
             usleep(100_000)
         }
-        for app in targets where !app.isTerminated {
-            app.forceTerminate()
-        }
-        usleep(100_000)
+        return targets.allSatisfy{$0.isTerminated}
     }
 }
 
@@ -1795,7 +1835,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         }
         setBusy(true,statusText:"Taranıyor…")
         DispatchQueue.global(qos:.userInitiated).async {
-            let rows = ResidueSearch.scan(query)
+            let rows = ResidueSearch.scan(query).filter{item in
+                guard let path = item.filePath, item.selectable else {return false}
+                return !Integrations.personal(path) || (item.serviceLabel == "Boş klasör" && (try? FileManager.default.contentsOfDirectory(atPath:path))?.isEmpty == true)
+            }
             DispatchQueue.main.async {
                 self.items = rows
                 self.setBusy(false,statusText: (query.isEmpty ? "Otomatik tarama" : "Arama")+" · "+String(rows.count)+" eşleşme")
@@ -1806,6 +1849,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 self.tableView.reloadData()
                 if !rows.isEmpty {self.tableView.scrollRowToVisible(0)}
                 self.updateFooter()
+            }
+        }
+    }
+    private var btmEntries = [LoginInventory.Entry]()
+    private let macRecords = NSButton(title:"macOS Kayıtlarını Oku…",target:nil,action:nil)
+    @objc private func loadMacRecords() {
+        guard background && !isBusy else {return}
+        setBusy(true,statusText:"macOS kayıtları okunuyor…")
+        DispatchQueue.global(qos:.userInitiated).async {
+            let entries = LoginInventory.readBTM()
+            DispatchQueue.main.async {
+                if let entries = entries {
+                    self.btmEntries = entries
+                    self.macRecords.title = "macOS Kaydını Yenile…"
+                    self.reloadServices()
+                } else {
+                    self.setBusy(false,statusText:"Ek kayıtlar okunamadı")
+                    self.updateFooter()
+                    self.showAlert(style:.warning,title:"macOS kayıtları alınamadı",message:"İzin verilmedi veya kayıtlar okunamadı. Mevcut liste korundu.")
+                }
             }
         }
     }
@@ -1824,6 +1887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         filters.isHidden = !background
         refresh.isHidden = !background
         orphanButton.isHidden = !background
+        macRecords.isHidden = !background
         tableView.enclosingScrollView?.hasHorizontalScroller = listing
         let status = tableView.tableColumns[1], size = tableView.tableColumns[3]
         status.minWidth = listing ? 88 : 115
@@ -1856,11 +1920,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         items = []
         tableView.reloadData()
         setBusy(true,statusText:"Arka plan kayıtları taranıyor…")
+        let extra = btmEntries
         DispatchQueue.global(qos:.userInitiated).async {
-            let found = Background.scan()
+            let found = LoginInventory.scan(extra:extra)
             DispatchQueue.main.async {
                 self.records = found.sorted { a,b in
                     if a.rank != b.rank {return a.rank < b.rank}
+                    if a.serviceName != b.serviceName {return a.serviceName.localizedStandardCompare(b.serviceName) == .orderedAscending}
                     return a.serviceLabel.localizedStandardCompare(b.serviceLabel) == .orderedAscending
                 }
                 self.setBusy(false,statusText:"")
@@ -1882,12 +1948,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         tableView.tableColumns[2].minWidth = width
         tableView.sizeToFit()
         tableView.reloadData()
+        if !items.isEmpty {tableView.scrollRowToVisible(0)}
         updateFooter()
     }
 
     private func cleanServices() {
         let deletingFiles = finding
-        let snapshot = items.filter{$0.isSelected}
+        let snapshot = items.filter{$0.isSelected && $0.selectable && $0.filePath != nil}
         guard !snapshot.isEmpty else {return}
         let alert = NSAlert()
         alert.alertStyle = .critical
@@ -1982,7 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             backing: .buffered,
             defer: false
         )
-        window.title = "Kazıgeç v0.3.4"
+        window.title = "Kazıgeç v0.3.6"
         window.minSize = NSSize(width: 820, height: 440)
         window.center()
 
@@ -2045,7 +2112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         orphanButton.target = self
         orphanButton.action = #selector(selectOrphans)
         orphanButton.isHidden = true
-        let listHeaderStack = NSStackView(views: [toggleAllCheckbox, orphanButton, queryField, searchButton, autoButton, spinner, NSView(), countLabel])
+        macRecords.isHidden = true
+        macRecords.target = self
+        macRecords.action = #selector(loadMacRecords)
+        macRecords.toolTip = "Ek arka plan kayıtlarını yönetici izniyle okur. Sistem ayarları değişmez."
+        let listHeaderStack = NSStackView(views: [toggleAllCheckbox, orphanButton, macRecords, queryField, searchButton, autoButton, spinner, NSView(), countLabel])
         listHeaderStack.orientation = .horizontal
         listHeaderStack.alignment = .centerY
         listHeaderStack.spacing = 10
@@ -2203,7 +2274,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.items = found
-                    self.setBusy(false, statusText: "\(found.count) öğe bulundu")
+                    let protectedCount = found.filter{!$0.selectable}.count
+                    self.setBusy(false, statusText: "\(found.count) öğe · \(protectedCount) korumalı veya bilgi amaçlı")
                     self.tableView.reloadData()
                     self.updateFooter()
                 }
@@ -2224,12 +2296,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     @objc private func rowCheckboxToggled(_ sender: NSButton) {
         let row = sender.tag
-        guard items.indices.contains(row) else { return }
+        guard items.indices.contains(row),items[row].selectable else { return }
         guard !isBusy else {return}
         items[row].isSelected = (sender.state == .on)
         if items[row].category == .receipt {
             let base = (items[row].displayPath as NSString).deletingPathExtension
-            for i in items.indices where items[i].category == .receipt && (items[i].displayPath as NSString).deletingPathExtension == base {
+            for i in items.indices where items[i].selectable && items[i].category == .receipt && (items[i].displayPath as NSString).deletingPathExtension == base {
                 items[i].isSelected = sender.state == .on
             }
             tableView.reloadData()
@@ -2239,7 +2311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     @objc private func tableDoubleClicked() {
         let row = tableView.clickedRow
-        guard items.indices.contains(row), let path = items[row].filePath else { return }
+        guard items.indices.contains(row), let path = items[row].filePath ?? items[row].revealPath else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
@@ -2265,15 +2337,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         paths.textContainer?.widthTracksTextView = true
         paths.font = .monospacedSystemFont(ofSize:12,weight:.regular)
         paths.string = selected.map{ $0.kind + ($0.requiresRootHint ? " · Yönetici" : "") + "\n" + $0.displayPath }.joined(separator:"\n\n")
+        if selected.contains(where:{$0.category == .appBundle}) {
+            let indirect = allRows.filter{["Homebrew","Gömülü servis","Sistem uzantısı"].contains($0.serviceLabel)}
+            for record in indirect {paths.string += "\n\n"+record.kind+"\n"+record.displayPath}
+        }
         scroll.documentView = paths
         scroll.hasVerticalScroller = true
         alert.accessoryView = scroll
-        let confirmBtn = alert.addButton(withTitle: "Kökten Kazı")
+        alert.informativeText += "\nKorumalı öğeler ve Anahtar Zinciri silinmez. macOS ek izin isteyebilir."
+        alert.addButton(withTitle:"Vazgeç")
+        let confirmBtn = alert.addButton(withTitle:"Kökten Kazı")
         confirmBtn.hasDestructiveAction = true
-        alert.addButton(withTitle: "Vazgeç")
 
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self = self else { return }
+            guard response == .alertSecondButtonReturn, let self = self else { return }
             self.performRemoval(metadata: metadata, snapshot:allRows)
         }
     }
@@ -2328,7 +2405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     private func setBusy(_ busy: Bool, statusText: String) {
         isBusy = busy
         orphanButton.isEnabled = false
-        for c in [modes,filters,refresh,queryField,searchButton,autoButton] as [NSControl] {c.isEnabled = !busy}
+        for c in [modes,filters,refresh,macRecords,queryField,searchButton,autoButton] as [NSControl] {c.isEnabled = !busy}
         dropZone.setEnabled(!busy)
         countLabel.stringValue = statusText
         if busy {
@@ -2346,7 +2423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             cleanButton.isEnabled = !isBusy && !selected.isEmpty
             let bytes = (selected.isEmpty ? items : selected).reduce(Int64(0)){$0+$1.sizeBytes}
             let prefix = selected.isEmpty ? "Toplam" : String(selected.count)+" öğe seçildi"
-            totalSizeLabel.stringValue = prefix+" · "+byteFormatter.string(fromByteCount:bytes)
+            totalSizeLabel.stringValue = items.isEmpty ? "Silinebilir eşleşme bulunamadı" : prefix+" · "+byteFormatter.string(fromByteCount:bytes)
             if selected.contains(where:{$0.category == .receipt}) {
                 totalSizeLabel.stringValue += " · Kurulum kayıtları birlikte seçilir"
             }
@@ -2357,6 +2434,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         let totalBytes = selectedItems.reduce(Int64(0)) { $0 + $1.sizeBytes }
         totalSizeLabel.stringValue = "Seçili Boyut: \(byteFormatter.string(fromByteCount: totalBytes))  (\(selectedItems.count)/\(available.count) öğe)"
 
+        if background && selectedItems.isEmpty {
+            totalSizeLabel.stringValue = "Gömülü yardımcıların kaydı doğrulanmamış olabilir."
+        }
         orphanButton.isEnabled = background && !isBusy && items.contains{$0.orphan}
         toggleAllCheckbox.isEnabled = !available.isEmpty && !isBusy
         if available.isEmpty {
@@ -2414,7 +2494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
         case "category":
             let cell = NSTableCellView()
-            let badge = NSTextField(labelWithString: " \(item.kind) ")
+            let badge = NSTextField(labelWithString: " "+(item.protection == nil ? item.kind : "Korunuyor")+" ")
             badge.font = .systemFont(ofSize: 11, weight: .semibold)
             badge.textColor = item.category.badgeColor
             badge.wantsLayer = true
@@ -2430,7 +2510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
         case "path":
             let cell = NSTableCellView()
-            let tf = NSTextField(labelWithString: item.displayPath)
+            let tf = NSTextField(labelWithString: item.displayPath + (item.protection.map{"\n"+$0} ?? ""))
             tf.font = item.filePath != nil
                 ? .monospacedSystemFont(ofSize: 11.5, weight: .regular)
                 : .systemFont(ofSize: 12, weight: .medium)
@@ -2438,7 +2518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
             tf.usesSingleLineMode = false
             tf.maximumNumberOfLines = 2
             tf.lineBreakMode = .byCharWrapping
-            tf.toolTip = (item.requiresRootHint ? "Yönetici izni gerekiyor\n" : "") + item.displayPath + (item.support.map{"\nDestek: "+$0} ?? "")
+            tf.toolTip = (item.protection.map{$0+"\n"} ?? "") + (item.requiresRootHint ? "Yönetici izni gerekiyor\n" : "") + item.displayPath + (item.support.map{"\nDestek: "+$0} ?? "")
             tf.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(tf)
             NSLayoutConstraint.activate([
@@ -2485,6 +2565,7 @@ private final class LoginRow: NSTableRowView {
 private extension RemnantItem {
     var serviceName: String {
         let name = serviceApp.hasSuffix(".app") ? String(serviceApp.dropLast(4)) : serviceApp
+        if !loginSource.isEmpty {return name}
         if name == "LogiOptionsPlus" {return "Logi Options+"}
         if name == "LogiRightSightForWebcams" {return "Logi RightSight"}
         if name.contains(".") {return name}
@@ -2494,6 +2575,7 @@ private extension RemnantItem {
         return readable.prefix(1).uppercased() + readable.dropFirst()
     }
     var subtitle: String {
+        if !loginSource.isEmpty {return loginSource+" · "+serviceLabel}
         let description: String
         if orphan { description = missingFile ? "Çalıştırılabilir dosya yok" : "Ana uygulama bulunamadı" }
         else if serviceLabel.lowercased().contains("updat") { description = "Güncelleme servisi" }
@@ -2506,13 +2588,13 @@ private extension RemnantItem {
 extension AppDelegate {
     @objc private func selectOrphans() {
         guard background, !isBusy else {return}
-        for i in items.indices { items[i].isSelected = items[i].orphan }
+        for i in items.indices { items[i].isSelected = items[i].selectable && items[i].orphan }
         tableView.reloadData()
         updateFooter()
     }
 
     @objc private func revealService(_ button: NSButton) {
-        guard background || finding, items.indices.contains(button.tag), let path = items[button.tag].filePath else {return}
+        guard background || finding, items.indices.contains(button.tag), let path = items[button.tag].filePath ?? items[button.tag].revealPath else {return}
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:path)])
     }
 
@@ -2520,13 +2602,13 @@ extension AppDelegate {
         guard background || finding, items.indices.contains(row) else {return nil}
         let view = LoginRow()
         view.warm = items[row].orphan
-        view.toolTip = items[row].filePath
+        view.toolTip = items[row].filePath ?? items[row].revealPath
         return view
     }
 
     private func serviceCell(_ item:RemnantItem, column:String, row:Int)->NSView {
         let cell = NSTableCellView()
-        cell.toolTip = item.filePath
+        cell.toolTip = item.filePath ?? item.revealPath
         func label(_ text:String, _ font:NSFont, _ color:NSColor)->NSTextField {
             let field = NSTextField(labelWithString:text)
             field.font = font
@@ -2552,12 +2634,12 @@ extension AppDelegate {
         cell.addSubview(stack)
         stack.centerYAnchor.constraint(equalTo:cell.centerYAnchor).isActive = true
         if column == "size" {
-            if item.filePath == nil {
+            if item.filePath == nil && item.revealPath == nil {
                 stack.addArrangedSubview(pill("Bilgi",.secondaryLabelColor))
                 stack.trailingAnchor.constraint(equalTo:cell.trailingAnchor,constant:-6).isActive = true
                 return cell
             }
-            let size = byteFormatter.string(fromByteCount:item.sizeBytes+item.extra)
+            let size = item.revealPath == nil ? byteFormatter.string(fromByteCount:item.sizeBytes+item.extra) : "—"
             let number = label(size,.monospacedDigitSystemFont(ofSize:12,weight:.medium),.secondaryLabelColor)
             number.alignment = .right
             number.toolTip = item.support.map{"Destek klasörü dahil · "+$0} ?? item.filePath
@@ -2566,7 +2648,7 @@ extension AppDelegate {
             finder.tag = row
             finder.isBordered = false
             finder.contentTintColor = .secondaryLabelColor
-            finder.toolTip = "Finder’da Göster · "+(item.filePath ?? "")
+            finder.toolTip = "Finder’da Göster · "+(item.filePath ?? item.revealPath ?? "")
             finder.widthAnchor.constraint(equalToConstant:26).isActive = true
             stack.addArrangedSubview(finder)
             stack.trailingAnchor.constraint(equalTo:cell.trailingAnchor,constant:-3).isActive = true
@@ -2588,6 +2670,8 @@ extension AppDelegate {
                 line.addArrangedSubview(label(item.serviceName,.boldSystemFont(ofSize:14),.labelColor))
                 if finding {
                     if item.category == .service {line.addArrangedSubview(pill(item.active ? "Çalışıyor" : "Pasif",item.active ? .systemGreen : .secondaryLabelColor))}
+                } else if !item.registration.isEmpty {
+                    line.addArrangedSubview(pill(item.registration,item.registration == "Kapalı" ? .secondaryLabelColor : .systemBlue))
                 } else {line.addArrangedSubview(pill(item.orphan ? "Kalıntı" : item.linkedApp ? "Kurulu" : "Belirsiz",item.orphan ? .systemOrange : .secondaryLabelColor))}
                 if item.requiresRootHint {
                     let lock = NSImageView()

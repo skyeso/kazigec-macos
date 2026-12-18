@@ -20,7 +20,11 @@ enum Guardrail {
         for case let child as URL in seq {
             var st = stat()
             if blocked(child.lastPathComponent) || lstat(child.path,&st) != 0 || st.st_flags & UInt32(SF_RESTRICTED) != 0 {return false}
-            if child.pathExtension.lowercased() == "app" && !safe(child.path) {return false}
+            if child.pathExtension.lowercased() == "app" {
+                let resolved = child.resolvingSymlinksInPath()
+                guard resolved.path.hasPrefix(URL(fileURLWithPath:path).resolvingSymlinksInPath().path+"/"),
+                      safe(resolved.path) else {return false}
+            }
         }
         return ok
     }
@@ -223,7 +227,7 @@ extension ResidueSearch {
     }
 
     static func remove(_ rows:[RemnantItem], metadata:AppMetadata? = nil)->RemovalEngine.Result {
-        let selected = rows.filter{$0.isSelected}
+        let selected = rows.filter{$0.isSelected && $0.selectable}
         for item in selected {
             if metadata != nil && item.systemAction != nil {continue}
             guard let p = item.filePath, Guardrail.treeSafe(p) else {return .init(deletedCount:0,freedBytes:0,errors:["Geçersiz seçim. Yeniden tarayın."])}

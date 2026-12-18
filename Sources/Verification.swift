@@ -25,7 +25,7 @@ enum DeepVerification {
             metadata = app
             original = items
             signature = DeepScanner.extractCodeSignInfo(for:app.appURL)
-            labels = items.compactMap { row in
+            labels = Integrations.loadedEmbedded(app).map{$0.1} + items.compactMap { row in
                 guard row.category == .service, let path = row.filePath, path.hasSuffix(".plist"),
                       let label = NSDictionary(contentsOfFile:path)?["Label"] as? String,
                       !Guardrail.blocked(label), !label.contains("/") else {return nil}
@@ -58,7 +58,13 @@ enum DeepVerification {
         var report = Report()
         report.record(initial)
         func rescan()->[RemnantItem] {
-            var rows = DeepScanner.scan(metadata:app,signature:context.signature).filter{$0.systemAction == nil}
+            var rows = DeepScanner.scan(metadata:app,signature:context.signature).filter{row in
+                switch row.systemAction {
+                case .removeLogin?, .cron?: return true
+                case .deleteDefaults?, .resetTCC?: return false
+                case nil: return true
+                }
+            }
             // Receipts and plists can disappear before the files they referenced.
             let found = Set(rows.compactMap{$0.filePath})
             for row in old {
@@ -81,7 +87,7 @@ enum DeepVerification {
         if removed && initial.errors.isEmpty && !running() {
             var retry = [RemnantItem]()
             for var row in rows {
-                guard let p = row.filePath, !protected(p), !row.requiresRootHint, row.category == .library,
+                guard row.selectable, let p = row.filePath, !protected(p), !row.requiresRootHint, row.category == .library,
                       Guardrail.treeSafe(p), row.serviceLabel != "Yardımcı" else {continue}
                 let originalPath = approved.contains(p) && (p.hasPrefix(home) || p.hasPrefix(AdditionalResidues.tempRoot+"/"))
                 let regenerated = validID && generated.contains(p) && !old.contains(where:{$0.filePath == p})
@@ -100,16 +106,35 @@ enum DeepVerification {
             row.isSelected = false
             let why:String
             if let path = row.filePath {
-                if protected(path) {why = "Seçim dışında bırakıldı veya seçilmeyen bir öğeyle çakışıyor."}
+                if let whyProtected = row.protection {why = whyProtected}
+                else if protected(path) {why = "Seçim dışında bırakıldı veya seçilmeyen bir öğeyle çakışıyor."}
                 else if !Guardrail.treeSafe(path) {why = "Erişim veya güvenlik denetimi başarısız oldu."; report.reasons.append(path+"\n"+why); continue}
                 else if !approved.contains(path) {why = "İlk onayda yoktu. Sahipliği veya silme izni doğrulanamadı."}
                 else if !initial.errors.isEmpty {why = "İlk işlem tamamlanamadı. Hata ayrıntıları aşağıda."}
                 else if row.requiresRootHint {why = "Yönetici yetkisi gerektiriyor. Yeniden yetki istenmedi."}
                 else if running() {why = "Uygulama hâlâ çalışıyor."}
                 else {why = "Silme sonrasında hâlâ mevcut. Yeniden inceleme gerekiyor."}
-            } else {why = "macOS bu servis ayarını tek başına silme komutu sunmuyor."}
+            } else if let protectedReason = row.protection {
+                why = protectedReason
+            } else {
+                switch row.serviceLabel {
+                case "Sistem uzantısı": why = "Uzantı hâlâ kayıtlı. macOS veya üretici kaldırma işlemini tamamlamalı."
+                case "Anahtar Zinciri": why = "Parola ve kimlik bilgilerine dokunulmadı."
+                case "Ağ ayarı": why = "Ağ yapılandırması kullanıcıya ait olabilir."
+                case "Zamanlama": why = "Görev ya da kontrol uyarısı sürüyor. Diğer zamanlamalar korunuyor."
+                case "Oturum açma": why = "Oturum kaydı hâlâ mevcut. Sistem Ayarları üzerinden denetlenebilir."
+                case "Homebrew": why = "Homebrew kurulum kaydı hâlâ mevcut."
+                default: why = "macOS tekil servis ayarını silme komutu sunmuyor."
+                }
+            }
             report.remaining.append(row)
             report.reasons.append(row.displayPath+"\n"+why)
+        }
+        if let original = old.first(where:{$0.serviceLabel == "Homebrew"}),
+           let root = original.displayPath.components(separatedBy:" · ").dropFirst().first,
+           root.hasPrefix("/"), FileManager.default.fileExists(atPath:root+"/.metadata/INSTALL_RECEIPT.json"),
+           !rows.contains(where:{$0.serviceLabel == "Homebrew"}) {
+            report.reasons.append("Homebrew kurulum kaydı kaldı · "+root)
         }
         if running() {report.reasons.append(app.title+" · Uygulama süreci hâlâ çalışıyor.")}
         let procs = Background.output("/bin/ps",["-axo","comm="])
